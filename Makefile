@@ -10,11 +10,13 @@ CORE_SRC := $(wildcard src/common/*.c)
 CORE_OBJ := $(CORE_SRC:%.c=$(BUILD)/%.o)
 CORE_LIB := $(BUILD)/liblbcore.a
 
-# lb = master + worker; main.c holds main(), the rest is reused by the tests.
+# lb = master, lb_worker = worker; the rest is shared with the tests.
 LB_MAIN  := src/master/main.c
-LB_SRC   := $(filter-out $(LB_MAIN),$(wildcard src/master/*.c src/worker/*.c))
+WK_MAIN  := src/worker/worker_main.c
+LB_SRC   := $(filter-out $(LB_MAIN) $(WK_MAIN),$(wildcard src/master/*.c src/worker/*.c))
 LB_OBJ   := $(LB_SRC:%.c=$(BUILD)/%.o)
 MAIN_OBJ := $(LB_MAIN:%.c=$(BUILD)/%.o)
+WK_OBJ   := $(WK_MAIN:%.c=$(BUILD)/%.o)
 
 LBCTL_OBJ := $(BUILD)/tools/lbctl.o
 
@@ -33,7 +35,7 @@ BACKEND_BIN := $(BACKEND_SRC:%.c=$(BUILD)/%)
 .SECONDARY:
 
 # backends: backend-urile de test (S4) sunt construite si de make simplu
-all: lb lbctl stub_worker backends
+all: lb lb_worker lbctl stub_worker backends
 
 $(CORE_LIB): $(CORE_OBJ)
 	ar rcs $@ $^
@@ -45,6 +47,9 @@ $(BUILD)/%.o: %.c
 # Link order: objects first, then the library, then system libraries.
 lb: $(MAIN_OBJ) $(LB_OBJ) $(CORE_LIB)
 	$(CC) $(LDFLAGS) $(MAIN_OBJ) $(LB_OBJ) $(CORE_LIB) $(LDLIBS) -o $@
+
+lb_worker: $(WK_OBJ) $(LB_OBJ) $(CORE_LIB)
+	$(CC) $(LDFLAGS) $(WK_OBJ) $(LB_OBJ) $(CORE_LIB) $(LDLIBS) -o $@
 
 lbctl: $(LBCTL_OBJ) $(CORE_LIB)
 	$(CC) $(LDFLAGS) $(LBCTL_OBJ) $(CORE_LIB) $(LDLIBS) -o $@
@@ -68,7 +73,7 @@ asan:
 	$(MAKE) BUILD=build-asan SAN="-fsanitize=address,undefined -fno-omit-frame-pointer" test
 
 clean:
-	rm -rf build build-asan build-debug lb lbctl stub_worker
+	rm -rf build build-asan build-debug lb lb_worker lbctl stub_worker
 
--include $(CORE_OBJ:.o=.d) $(LB_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(LBCTL_OBJ:.o=.d) $(STUB_OBJ:.o=.d) \
+-include $(CORE_OBJ:.o=.d) $(LB_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(WK_OBJ:.o=.d) $(LBCTL_OBJ:.o=.d) $(STUB_OBJ:.o=.d) \
          $(TEST_BIN:=.d) $(BACKEND_BIN:=.d)

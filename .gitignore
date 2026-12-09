@@ -1,6 +1,7 @@
 /build/
 /build-asan/
 /lb
+/lb_worker
 /lbctl
 /build-debug/
 /stub_worker
