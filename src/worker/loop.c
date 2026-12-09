@@ -5,8 +5,8 @@
  * wakeups is small next to the bug risk of edge-triggered; ET can be
  * measured in D8 if the benchmarks ask for it.
  *
- * epoll_data.ptr is either &listener_tag (the listening socket) or a
- * struct lb_conn *. One dereference dispatches, no lookup table.
+ * epoll_data.ptr is &listener_tag, a struct lb_conn * (echo) or a
+ * struct lb_endpoint * (relay).
  */
 #include "lb_loop.h"
 
@@ -19,6 +19,7 @@
 
 #include "lb_conn.h"
 #include "net.h"
+#include "relay.h"
 
 #define MAX_EVENTS 64
 
@@ -33,7 +34,7 @@ static void close_conn(int ep, struct lb_conn *c)
 }
 
 /* Accept every pending connection (until EAGAIN) and register it. */
-static void accept_all(int ep, int lfd)
+static void accept_all(int ep, int lfd, const struct sockaddr_in *backend)
 {
     for (;;) {
         int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -43,6 +44,10 @@ static void accept_all(int ep, int lfd)
             if (errno != EAGAIN && errno != EWOULDBLOCK)
                 perror("accept4");      /* EMFILE etc: log, keep serving */
             return;
+        }
+        if (backend != NULL) {
+            lb_pair_open(ep, cfd, backend);
+            continue;
         }
         struct lb_conn *c = lb_conn_new(cfd);
         if (c == NULL) {
@@ -78,7 +83,7 @@ static void handle_conn(int ep, struct lb_conn *c)
     }
 }
 
-int lb_loop_run(int lfd)
+int lb_loop_run(int lfd, const struct sockaddr_in *backend)
 {
     if (lb_set_nonblock(lfd) == -1)
         return -1;
@@ -106,9 +111,12 @@ int lb_loop_run(int lfd)
         }
         for (int i = 0; i < n; i++) {
             if (evs[i].data.ptr == &listener_tag)
-                accept_all(ep, lfd);
+                accept_all(ep, lfd, backend);
+            else if (backend != NULL)
+                lb_relay_on_event(evs[i].data.ptr, evs[i].events);
             else
                 handle_conn(ep, evs[i].data.ptr);
         }
+        lb_relay_reap();
     }
 }

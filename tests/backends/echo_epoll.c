@@ -42,7 +42,7 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "echo_epoll listening on 127.0.0.1:%ld\n", port);
 
-    lb_loop_run(lfd);
+    lb_loop_run(lfd, NULL);
     perror("lb_loop_run");
     return 1;
 }
