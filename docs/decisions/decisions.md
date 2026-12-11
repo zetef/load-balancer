@@ -61,3 +61,20 @@ Picked: argv:
     lb --worker <index> --listen <ip:port> --shm <name> --connect-timeout <ms> --idle-timeout <ms>
 
 You can see it with ps -o args and start a worker by hand. The worker does not read lb.conf, so a restarted worker can't get a newer config than the others. Timeouts are read once at start. Reload changes only backends, weights and the algorithm.
+
+## 15. Reload rules
+Reload (SIGHUP) changes only backends, weights and the algorithm (decision 14).
+Picked:
+- listen, workers, timeouts and admin_socket need a restart. If they change, the master logs "needs a restart, ignored", keeps the old value and applies the rest.
+- A kept backend (same name) keeps its slot. A new address for a kept name is changed in place: new connections use it, old ones finish on the old one.
+- A removed slot gets in_use 0 and is not reused in the same reload, even with active_conns 0. A later reload can reuse it only when active_conns is 0 (decision 2).
+- A backend removed and added again while its old slot still has connections gets a new slot.
+- If an added backend finds no free slot, the whole reload is refused and nothing in shm changes.
+
+## 16. Stop and the double signal
+Ctrl-C sends SIGINT to the whole foreground process group, and systemd sends SIGTERM to the whole cgroup, so a worker could get two stop signals.
+Picked:
+- Each worker gets its own process group (setpgid(0, 0) in the child before exec). Ctrl-C reaches only the master, which sends one SIGTERM to each worker.
+- The master waits for the workers up to a stop deadline of 10 s (longer than the 5 s worker drain), then sends SIGKILL to the ones left. A second SIGTERM or SIGINT to the master sends SIGKILL right away.
+- The worker treats any number of SIGTERM/SIGINT as one drain request (D7).
+- With systemd: KillMode=mixed and TimeoutStopSec above 10 s.
