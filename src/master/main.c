@@ -1,23 +1,41 @@
 /* lb master: lb [--check] [--worker-bin <path>] [--worker-extra "<args>"]
- *              [--fd-audit | --fd-audit-leak] [config]
- * SIGINT/SIGTERM = stop, SIGHUP = re-apply the config, SIGCHLD = reap and respawn. */
+ *              [--fd-audit | --fd-audit-leak] [--stop-timeout <ms>]
+ *              [--dummy-thread before|after] [config]
+ * SIGINT/SIGTERM = stop, SIGHUP = reload the config, SIGCHLD = reap and respawn.
+ * Signals are blocked first and read through a signalfd in an epoll loop (C4). */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
 #include "config.h"
+#include "reload.h"
 #include "shm.h"
 #include "supervisor.h"
 
-#define STOP_DEADLINE_MS 5000
+/* mai mare decat drain-ul workerului (5 s) */
+#define STOP_DEADLINE_MS 10000
+
+struct master {
+    struct lb_supervisor *sup;
+    const char           *path;
+    struct lb_config     *cfg;
+    struct lb_shm        *shm;
+    int                   tfd;
+    long                  stop_ms;
+    int                   stopping;
+    int64_t               stop_start_ms;
+};
 
 static void print_config(const struct lb_config *cfg)
 {
@@ -34,15 +52,153 @@ static void print_config(const struct lb_config *cfg)
     fflush(stdout);
 }
 
-/* semnalele raman blocate si sunt citite cu sigtimedwait (C4: signalfd) */
-static int block_signals(sigset_t *set, sigset_t *old)
+/* inainte de orice thread */
+static int setup_signals(sigset_t *orig)
 {
-    sigemptyset(set);
-    sigaddset(set, SIGINT);
-    sigaddset(set, SIGTERM);
-    sigaddset(set, SIGHUP);
-    sigaddset(set, SIGCHLD);
-    return sigprocmask(SIG_BLOCK, set, old);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGHUP);
+    sigaddset(&mask, SIGCHLD);
+    int rc = pthread_sigmask(SIG_BLOCK, &mask, orig);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+
+    struct sigaction ign;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    if (sigaction(SIGPIPE, &ign, NULL) == -1) {
+        return -1;
+    }
+    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+}
+
+enum { LOOP_CONTINUE, LOOP_FATAL };
+
+static int start_stop(struct master *m, int sig, uint32_t from)
+{
+    if (m->stopping) {
+        fprintf(stderr, "lb: second %s from pid %u, not waiting any more\n", strsignal(sig), from);
+        supervisor_kill_all(m->sup, "second stop signal");
+        return 0;
+    }
+    m->stopping = 1;
+    m->stop_start_ms = lb_now_ms();
+    int n = supervisor_begin_stop(m->sup);
+
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_sec = m->stop_ms / 1000;
+    its.it_value.tv_nsec = (m->stop_ms % 1000) * 1000000L;
+    if (timerfd_settime(m->tfd, 0, &its, NULL) == -1) {
+        fprintf(stderr, "lb: timerfd_settime: %s\n", strerror(errno));
+        return -1;
+    }
+    fprintf(stderr, "lb: %s from pid %u, stopping: %d workers draining, deadline %ld ms\n",
+            strsignal(sig), from, n, m->stop_ms);
+    return 0;
+}
+
+static int handle_signals(int sfd, struct master *m)
+{
+    for (;;) {
+        struct signalfd_siginfo si;
+        ssize_t n = read(sfd, &si, sizeof si);
+        if (n == -1) {
+            if (errno == EAGAIN) {
+                return LOOP_CONTINUE;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "lb: read signalfd: %s\n", strerror(errno));
+            return LOOP_FATAL;
+        }
+        if (n != (ssize_t)sizeof si) {
+            fprintf(stderr, "lb: read signalfd: short read %zd\n", n);
+            return LOOP_FATAL;
+        }
+
+        switch (si.ssi_signo) {
+        case SIGCHLD:
+            supervisor_reap(m->sup);
+            break;
+        case SIGHUP:
+            if (m->stopping) {
+                fprintf(stderr, "lb: SIGHUP from pid %u ignored, stopping\n", si.ssi_pid);
+                break;
+            }
+            fprintf(stderr, "lb: SIGHUP from pid %u, reloading %s\n", si.ssi_pid, m->path);
+            if (lb_reload(m->path, m->cfg, m->shm) == -1) {
+                fprintf(stderr, "lb: fatal: cannot update shm: %s\n", strerror(errno));
+                return LOOP_FATAL;
+            }
+            break;
+        case SIGTERM:
+        case SIGINT:
+            if (start_stop(m, (int)si.ssi_signo, si.ssi_pid) == -1) {
+                return LOOP_FATAL;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void handle_deadline(struct master *m)
+{
+    uint64_t expirations;
+    if (read(m->tfd, &expirations, sizeof expirations) != (ssize_t)sizeof expirations) {
+        return;
+    }
+    fprintf(stderr, "lb: stop deadline of %ld ms reached\n", m->stop_ms);
+    supervisor_kill_all(m->sup, "stop deadline");
+}
+
+/* C4 pasul 5: experiment */
+enum { DUMMY_NONE, DUMMY_BEFORE, DUMMY_AFTER };
+
+static void *dummy_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        sleep(1);
+    }
+    return NULL;
+}
+
+static int start_dummy_thread(void)
+{
+    pthread_t t;
+    int rc = pthread_create(&t, NULL, dummy_main, NULL);
+    if (rc == 0) {
+        rc = pthread_detach(t);
+    }
+    if (rc != 0) {
+        fprintf(stderr, "lb: dummy thread: %s\n", strerror(rc));
+        return -1;
+    }
+    return 0;
+}
+
+static int dummy_mode(int argc, char **argv)
+{
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--dummy-thread") == 0) {
+            if (strcmp(argv[i + 1], "before") == 0) {
+                return DUMMY_BEFORE;
+            }
+            if (strcmp(argv[i + 1], "after") == 0) {
+                return DUMMY_AFTER;
+            }
+        }
+    }
+    return DUMMY_NONE;
 }
 
 /* stub_worker din directorul lui lb */
@@ -81,18 +237,38 @@ static int open_audit_fds(const char *cfg_path, int leak, int fds[3])
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "usage: %s [--check] [--worker-bin <path>] [--worker-extra \"<args>\"] "
-                    "[--fd-audit | --fd-audit-leak] [config]\n", prog);
+    fprintf(stderr, "usage: %s [--check] [--worker-bin <path>] [--worker-extra \"<args>\"]\n"
+                    "          [--fd-audit | --fd-audit-leak] [--stop-timeout <ms>]\n"
+                    "          [--dummy-thread before|after] [config]\n", prog);
     exit(2);
 }
 
 int main(int argc, char **argv)
 {
+    int dummy = dummy_mode(argc, argv);
+    if (dummy == DUMMY_BEFORE) {
+        fprintf(stderr, "lb: WRONG ORDER (C4 step 5): dummy thread created before blocking signals\n");
+        if (start_dummy_thread() == -1) {
+            return EXIT_FAILURE;
+        }
+    }
+
+    sigset_t orig;
+    int sfd = setup_signals(&orig);
+    if (sfd == -1) {
+        fprintf(stderr, "lb: signal setup: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    if (dummy == DUMMY_AFTER && start_dummy_thread() == -1) {
+        return EXIT_FAILURE;
+    }
+
     int check_only = 0;
     int fd_audit = 0;   /* 1 = cu CLOEXEC, 2 = cu un fd scapat */
     const char *path = "conf/lb.conf.example";
     const char *worker_bin = NULL;
     const char *worker_extra = NULL;
+    long stop_ms = STOP_DEADLINE_MS;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--check") == 0) {
@@ -105,6 +281,13 @@ int main(int argc, char **argv)
             fd_audit = 1;
         } else if (strcmp(argv[i], "--fd-audit-leak") == 0) {
             fd_audit = 2;
+        } else if (strcmp(argv[i], "--stop-timeout") == 0 && i + 1 < argc) {
+            if (parse_long(argv[++i], 1, 600000, &stop_ms) == -1) {
+                fprintf(stderr, "lb: --stop-timeout needs 1..600000 ms\n");
+                usage(argv[0]);
+            }
+        } else if (strcmp(argv[i], "--dummy-thread") == 0 && i + 1 < argc) {
+            i++;
         } else if (argv[i][0] == '-') {
             usage(argv[0]);
         } else {
@@ -137,9 +320,21 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    sigset_t set, orig;
-    if (block_signals(&set, &orig) == -1) {
-        fprintf(stderr, "lb: sigprocmask: %s\n", strerror(errno));
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep == -1) {
+        fprintf(stderr, "lb: epoll_create1: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (tfd == -1) {
+        fprintf(stderr, "lb: timerfd_create: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = sfd };
+    struct epoll_event tev = { .events = EPOLLIN, .data.fd = tfd };
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, sfd, &ev) == -1 ||
+        epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &tev) == -1) {
+        fprintf(stderr, "lb: epoll_ctl: %s\n", strerror(errno));
         return EXIT_FAILURE;
     }
 
@@ -167,51 +362,54 @@ int main(int argc, char **argv)
     fflush(stdout);
     supervisor_start_all(&sup);
 
-    int stop = 0;
-    while (!stop) {
+    struct master m = {
+        .sup = &sup, .path = path, .cfg = &cfg, .shm = shm,
+        .tfd = tfd, .stop_ms = stop_ms, .stopping = 0,
+    };
+    int fatal = 0;
+    while (!fatal && !(m.stopping && supervisor_running(&sup) == 0)) {
         long timeout = supervisor_next_timeout_ms(&sup);
-        siginfo_t info;
-        int sig;
-        if (timeout < 0) {
-            sig = sigwaitinfo(&set, &info);
-        } else {
-            struct timespec ts = { timeout / 1000, (timeout % 1000) * 1000000L };
-            sig = sigtimedwait(&set, &info, &ts);      /* EAGAIN = timpul unui restart */
+        struct epoll_event evs[4];
+        int n = epoll_wait(ep, evs, 4, timeout > INT_MAX ? INT_MAX : (int)timeout);
+        if (n == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "lb: epoll_wait: %s\n", strerror(errno));
+            fatal = 1;
+            break;
         }
-
-        if (sig == -1) {
-            if (errno != EAGAIN && errno != EINTR) {
-                fprintf(stderr, "lb: sigtimedwait: %s\n", strerror(errno));
-                status = EXIT_FAILURE;
-                break;
+        for (int i = 0; i < n; i++) {
+            if (evs[i].data.fd == sfd) {
+                if (handle_signals(sfd, &m) == LOOP_FATAL) {
+                    fatal = 1;
+                }
+            } else if (evs[i].data.fd == tfd) {
+                handle_deadline(&m);
             }
-        } else if (sig == SIGCHLD) {
-            supervisor_reap(&sup);
-        } else if (sig == SIGHUP) {
-            int rc = lb_shm_apply_config(shm, &cfg);
-            if (rc != 0) {
-                fprintf(stderr, "lb: fatal: cannot update shm: %s\n", strerror(rc));
-                status = EXIT_FAILURE;
-                break;
-            }
-            printf("lb: config re-applied, generation %llu\n",
-                   (unsigned long long)atomic_load(&shm->generation));
-            fflush(stdout);
-        } else {
-            fprintf(stderr, "lb: %s received, stopping\n", strsignal(sig));
-            stop = 1;
+        }
+        if (fatal) {
+            break;
         }
 
         supervisor_tick(&sup);
-        if (supervisor_all_gave_up(&sup)) {
+        if (!m.stopping && supervisor_all_gave_up(&sup)) {
             fprintf(stderr, "lb: every worker slot is in a crash loop, exiting\n");
-            status = EXIT_FAILURE;
-            break;
+            fatal = 1;
         }
     }
+    if (fatal) {
+        status = EXIT_FAILURE;
+    } else {
+        fprintf(stderr, "lb: all workers stopped in %lld ms\n",
+                (long long)(lb_now_ms() - m.stop_start_ms));
+    }
 
-    supervisor_stop_all(&sup, STOP_DEADLINE_MS);
+    supervisor_stop_all(&sup, stop_ms);
 
+    close(ep);
+    close(tfd);
+    close(sfd);
     for (int i = 0; i < 3; i++) {
         if (audit_fds[i] != -1) {
             close(audit_fds[i]);
