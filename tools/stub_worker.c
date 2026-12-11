@@ -1,15 +1,18 @@
 /* Stub worker (C2, C3): se ataseaza la regiune si o afiseaza.
  *   stub_worker [--worker <i> --listen <ip:port> --shm <nume> --connect-timeout <ms> --idle-timeout <ms>]
  *               [--bump <slot>] [--lock-and-die] [--crash-after <s>] [--exit-after <s> <cod>] [--ignore-term]
+ *               [--drain-ms <ms>]
  * Test de versiune: compileaza cu -DSTUB_EXPECT_VERSION=2 (comanda e in documentul C1-C2). */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -19,14 +22,6 @@
 #ifndef STUB_EXPECT_VERSION
 #define STUB_EXPECT_VERSION LB_SHM_VERSION
 #endif
-
-static volatile sig_atomic_t stop;
-
-static void on_stop(int sig)
-{
-    (void)sig;
-    stop = 1;
-}
 
 /* Campurile structurale, copiate sub lock la schimbarea generation (decizia 10) */
 struct local_copy {
@@ -43,7 +38,8 @@ static void usage(const char *prog)
     fprintf(stderr, "usage: %s [--worker <i>] [--listen <ip:port>] [--shm <name>]\n"
                     "       [--connect-timeout <ms>] [--idle-timeout <ms>]\n"
                     "       [--bump <slot>] [--lock-and-die]\n"
-                    "       [--crash-after <s>] [--exit-after <s> <code>] [--ignore-term]\n", prog);
+                    "       [--crash-after <s>] [--exit-after <s> <code>] [--ignore-term]\n"
+                    "       [--drain-ms <ms>]\n", prog);
     exit(2);
 }
 
@@ -66,6 +62,13 @@ static long elapsed_s(const struct timespec *start)
     return (long)(now.tv_sec - start->tv_sec);
 }
 
+static long long now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 /* raise in loc de *(int *)0 = 0, care e UB */
 static void crash_now(void)
 {
@@ -86,7 +89,7 @@ static int copy_table(struct lb_shm *shm, struct local_copy *lc)
     if (lc->count > LB_MAX_BACKENDS) {
         lc->count = LB_MAX_BACKENDS;
     }
-    for (uint32_t i = 0; i < lc->count; i++) {
+    for (uint32_t i = 0; i < LB_MAX_BACKENDS; i++) {
         memcpy(lc->name[i], shm->backends[i].name, LB_NAME_LEN);
         lc->name[i][LB_NAME_LEN - 1] = '\0';
         lc->addr[i]   = shm->backends[i].addr;
@@ -127,11 +130,15 @@ static void print_table(struct lb_shm *shm, const struct local_copy *lc)
            (unsigned long long)lc->generation,
            algo_name(atomic_load_explicit(&shm->algorithm, memory_order_relaxed)),
            lc->count);
-    for (uint32_t i = 0; i < lc->count; i++) {
+    for (uint32_t i = 0; i < LB_MAX_BACKENDS; i++) {
+        const struct lb_backend *b = &shm->backends[i];
         if (!lc->in_use[i]) {
+            uint32_t a = atomic_load_explicit(&b->active_conns, memory_order_relaxed);
+            if (a > 0) {
+                printf("  [%u] %-12s removed (in_use 0), active_conns %u\n", i, lc->name[i], a);
+            }
             continue;
         }
-        const struct lb_backend *b = &shm->backends[i];
         char ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &lc->addr[i].sin_addr, ip, sizeof ip);
         printf("  [%u] %-12s %s:%u weight %u  %-4s %-8s active_conns %u\n",
@@ -152,6 +159,7 @@ int main(int argc, char **argv)
     long crash_after = -1;
     long exit_after = -1, exit_code = 0;
     int ignore_term = 0;
+    long drain_ms = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) {
@@ -173,6 +181,8 @@ int main(int argc, char **argv)
             exit_code  = arg_long(argv[0], "--exit-after", argv[++i], 0, 255);
         } else if (strcmp(argv[i], "--ignore-term") == 0) {
             ignore_term = 1;
+        } else if (strcmp(argv[i], "--drain-ms") == 0 && i + 1 < argc) {
+            drain_ms = arg_long(argv[0], "--drain-ms", argv[++i], 0, 600000);
         } else {
             usage(argv[0]);
         }
@@ -245,18 +255,18 @@ int main(int argc, char **argv)
         _exit(1);   /* fara unlock: ca un crash */
     }
 
-    /* fara SA_RESTART: sleep() e intrerupt de semnal */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_stop;
-    sigemptyset(&sa.sa_mask);
-    struct sigaction ign;
-    memset(&ign, 0, sizeof ign);
-    ign.sa_handler = SIG_IGN;
-    sigemptyset(&ign.sa_mask);
-    if (sigaction(SIGINT, &sa, NULL) == -1 ||
-        sigaction(SIGTERM, ignore_term ? &ign : &sa, NULL) == -1) {
-        fprintf(stderr, "stub: sigaction: %s\n", strerror(errno));
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGHUP);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) == -1) {
+        fprintf(stderr, "stub: sigprocmask: %s\n", strerror(errno));
+        return 1;
+    }
+    int sfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (sfd == -1) {
+        fprintf(stderr, "stub: signalfd: %s\n", strerror(errno));
         return 1;
     }
 
@@ -269,7 +279,12 @@ int main(int argc, char **argv)
     memset(&lc, 0, sizeof lc);
     int ret = 0;
 
-    while (!stop) {
+    int draining = 0;
+    long long drain_end = 0;
+    for (;;) {
+        if (draining && now_ms() >= drain_end) {
+            break;
+        }
         if (crash_after >= 0 && elapsed_s(&start) >= crash_after) {
             crash_now();
         }
@@ -292,11 +307,44 @@ int main(int argc, char **argv)
             }
             print_table(shm, &lc);
         }
-        sleep(1);
+
+        long long wait = 1000;
+        if (draining && drain_end - now_ms() < wait) {
+            wait = drain_end - now_ms();
+            if (wait < 0) {
+                wait = 0;
+            }
+        }
+        struct pollfd pfd = { .fd = sfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, (int)wait);
+        if (pr == -1 && errno != EINTR) {
+            fprintf(stderr, "stub: poll: %s\n", strerror(errno));
+            ret = 1;
+            break;
+        }
+        struct signalfd_siginfo si;
+        while (pr > 0 && read(sfd, &si, sizeof si) == (ssize_t)sizeof si) {
+            int sig = (int)si.ssi_signo;
+            if (sig == SIGHUP) {
+                printf("stub[%ld]: SIGHUP ignored (table changes come through generation)\n", worker);
+            } else if (sig == SIGTERM && ignore_term) {
+                printf("stub[%ld]: SIGTERM ignored (--ignore-term)\n", worker);
+            } else if (draining) {
+                printf("stub[%ld]: %s, already draining\n", worker, strsignal(sig));
+            } else {
+                draining = 1;
+                drain_end = now_ms() + drain_ms;
+                printf("stub[%ld]: %s from pid %u, drain start (%ld ms)\n",
+                       worker, strsignal(sig), si.ssi_pid, drain_ms);
+            }
+            fflush(stdout);
+        }
     }
-    if (stop && worker >= 0) {
-        printf("stub[%ld]: stop signal, exiting\n", worker);
+    if (draining) {
+        printf("stub[%ld]: drain done, exiting\n", worker);
+        fflush(stdout);
     }
+    close(sfd);
 
     if (bump_slot >= 0) {
         atomic_fetch_sub_explicit(&shm->backends[bump_slot].active_conns, 1, memory_order_relaxed);
