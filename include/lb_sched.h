@@ -1,6 +1,7 @@
 #ifndef LB_SCHED_OPS_H
 #define LB_SCHED_OPS_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <netinet/in.h>
 
@@ -17,6 +18,10 @@ struct lb_sched_ops {
 };
 
 extern const struct lb_sched_ops lb_sched_rr;
+extern const struct lb_sched_ops lb_sched_lc;
+extern const struct lb_sched_ops lb_sched_hash;
+
+uint32_t lb_fnv1a(const void *data, size_t len);
 
 /* NULL if unknown */
 const struct lb_sched_ops *lb_sched_find(const char *name);

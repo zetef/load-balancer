@@ -5,6 +5,8 @@
 
 static const struct lb_sched_ops *const registry[] = {
     &lb_sched_rr,
+    &lb_sched_lc,
+    &lb_sched_hash,
 };
 
 #define N_SCHED (sizeof registry / sizeof registry[0])
