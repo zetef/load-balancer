@@ -72,5 +72,7 @@ long supervisor_next_timeout_ms(const struct lb_supervisor *s);
 int supervisor_running(const struct lb_supervisor *s);
 int supervisor_all_gave_up(const struct lb_supervisor *s);
 void supervisor_stop_all(struct lb_supervisor *s, long deadline_ms);
+int supervisor_begin_stop(struct lb_supervisor *s);
+void supervisor_kill_all(struct lb_supervisor *s, const char *why);
 
 #endif

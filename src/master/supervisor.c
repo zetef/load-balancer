@@ -134,6 +134,10 @@ int supervisor_spawn(struct lb_supervisor *s, int slot)
 
     if (pid == 0) {
         /* copil: pana la exec doar functii async-signal-safe */
+        /* grup propriu: Ctrl-C ajunge doar la master */
+        if (setpgid(0, 0) == -1) {
+            _exit(126);
+        }
         sigprocmask(SIG_SETMASK, &s->child_mask, NULL);
         if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1) {
             _exit(126);
@@ -352,16 +356,34 @@ static void nap_ms(long ms)
     }
 }
 
-void supervisor_stop_all(struct lb_supervisor *s, long deadline_ms)
+int supervisor_begin_stop(struct lb_supervisor *s)
 {
-    s->stopping = 1;
+    if (!s->stopping) {
+        s->stopping = 1;
+        for (int i = 0; i < s->n; i++) {
+            if (s->slots[i].state == LB_SLOT_WAITING) {
+                s->slots[i].state = LB_SLOT_EMPTY;
+            }
+        }
+        kill_running(s, SIGTERM);
+    }
+    return supervisor_running(s);
+}
+
+void supervisor_kill_all(struct lb_supervisor *s, const char *why)
+{
     for (int i = 0; i < s->n; i++) {
-        if (s->slots[i].state == LB_SLOT_WAITING) {
-            s->slots[i].state = LB_SLOT_EMPTY;
+        if (s->slots[i].state == LB_SLOT_RUNNING) {
+            fprintf(stderr, "lb: worker %d pid %d still running (%s), SIGKILL\n",
+                    i, (int)s->slots[i].pid, why);
         }
     }
+    kill_running(s, SIGKILL);
+}
 
-    kill_running(s, SIGTERM);
+void supervisor_stop_all(struct lb_supervisor *s, long deadline_ms)
+{
+    supervisor_begin_stop(s);
     int64_t end = lb_now_ms() + deadline_ms;
     while (supervisor_running(s) > 0 && lb_now_ms() < end) {
         supervisor_reap(s);

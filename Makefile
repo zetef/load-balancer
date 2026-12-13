@@ -29,7 +29,7 @@ TEST_BIN := $(TEST_SRC:%.c=$(BUILD)/%)
 BACKEND_SRC := $(wildcard tests/backends/*.c)
 BACKEND_BIN := $(BACKEND_SRC:%.c=$(BUILD)/%)
 
-.PHONY: all clean test asan backends
+.PHONY: all clean test asan tsan backends
 
 # Keep test and backend objects (chained pattern rules would delete them).
 .SECONDARY:
@@ -72,8 +72,12 @@ backends: $(BACKEND_BIN)
 asan:
 	$(MAKE) BUILD=build-asan SAN="-fsanitize=address,undefined -fno-omit-frame-pointer" test
 
+# TSan nu merge impreuna cu ASan: build separat (C5, NFR-2)
+tsan:
+	$(MAKE) BUILD=build-tsan SAN="-fsanitize=thread" test
+
 clean:
-	rm -rf build build-asan build-debug lb lb_worker lbctl stub_worker
+	rm -rf build build-asan build-tsan build-debug lb lb_worker lbctl stub_worker
 
 -include $(CORE_OBJ:.o=.d) $(LB_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(WK_OBJ:.o=.d) $(LBCTL_OBJ:.o=.d) $(STUB_OBJ:.o=.d) \
          $(TEST_BIN:=.d) $(BACKEND_BIN:=.d)
