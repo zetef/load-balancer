@@ -1,0 +1,96 @@
+#include "table.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "shm.h"
+
+struct lb_shm *lb_table_attach(const char *name)
+{
+    /* no O_CREAT: only the master creates the region */
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd == -1) {
+        fprintf(stderr, "lb_worker: shm_open %s: %s\n", name, strerror(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == -1) {
+        fprintf(stderr, "lb_worker: fstat: %s\n", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    if ((size_t)st.st_size < lb_shm_size()) {
+        fprintf(stderr, "lb_worker: shm is %lld bytes, expected %zu\n",
+                (long long)st.st_size, lb_shm_size());
+        close(fd);
+        return NULL;
+    }
+    void *p = mmap(NULL, lb_shm_size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int saved = errno;
+    close(fd);
+    if (p == MAP_FAILED) {
+        fprintf(stderr, "lb_worker: mmap: %s\n", strerror(saved));
+        return NULL;
+    }
+    struct lb_shm *shm = p;
+    if (shm->version != LB_SHM_VERSION) {
+        fprintf(stderr, "lb_worker: shm version %u, expected %d\n",
+                shm->version, LB_SHM_VERSION);
+        munmap(p, lb_shm_size());
+        return NULL;
+    }
+    return shm;
+}
+
+void lb_table_detach(struct lb_shm *shm)
+{
+    if (shm != NULL)
+        munmap(shm, lb_shm_size());
+}
+
+int lb_table_refresh(struct lb_table *t)
+{
+    struct lb_shm *shm = t->shm;
+    uint64_t gen = atomic_load_explicit(&shm->generation, memory_order_acquire);
+    if (gen == t->generation)
+        return 0;
+    if (lb_shm_lock(shm, NULL, NULL) != 0)
+        return -1;
+    t->generation = atomic_load_explicit(&shm->generation, memory_order_acquire);
+    t->algorithm = atomic_load_explicit(&shm->algorithm, memory_order_relaxed);
+    for (int i = 0; i < LB_MAX_BACKENDS; i++) {
+        const struct lb_backend *b = &shm->backends[i];
+        t->in_use[i] = b->in_use;
+        t->addr[i] = b->addr;
+        memcpy(t->name[i], b->name, LB_NAME_LEN);
+        t->name[i][LB_NAME_LEN - 1] = '\0';
+    }
+    lb_shm_unlock(shm);
+    return 1;
+}
+
+int lb_table_usable(const struct lb_table *t, int i)
+{
+    const struct lb_backend *b = &t->shm->backends[i];
+    return t->in_use[i]
+        && atomic_load_explicit(&b->health_state, memory_order_relaxed) == LB_HEALTH_UP
+        && atomic_load_explicit(&b->admin_state, memory_order_relaxed) == LB_ADMIN_ENABLED;
+}
+
+/* counters publish nothing else: relaxed is enough */
+void lb_backend_acquire(const struct lb_table *t, int i)
+{
+    struct lb_backend *b = &t->shm->backends[i];
+    atomic_fetch_add_explicit(&b->active_conns, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->total_conns, 1, memory_order_relaxed);
+}
+
+void lb_backend_release(const struct lb_table *t, int i)
+{
+    atomic_fetch_sub_explicit(&t->shm->backends[i].active_conns, 1, memory_order_relaxed);
+}

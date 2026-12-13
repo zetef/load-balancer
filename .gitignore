@@ -2,6 +2,7 @@
 /build-asan/
 /build-tsan/
 /lb
+/lb_worker
 /lbctl
 /build-debug/
 /stub_worker

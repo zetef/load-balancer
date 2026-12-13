@@ -1,0 +1,330 @@
+/* D3 relay: client <-> LB <-> backend.
+ *
+ * Each direction: read 0 -> EOF -> flush buffer -> shutdown(other, SHUT_WR).
+ * Pair closes when both sides got SHUT_WR, or on any error.
+ * Buffer pending -> don't read the source (back-pressure).
+ * 2 x 16 KiB per pair, ~320 MiB for 10k pairs.
+ */
+#include "relay.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "net.h"
+#include "worker.h"
+
+#define RELAY_BUF 16384
+
+/* pending bytes: data[off, len) */
+struct buf {
+    char data[RELAY_BUF];
+    size_t len;
+    size_t off;
+};
+
+struct lb_endpoint {
+    struct lb_pair *pair;
+    int fd;
+    int eof;            /* peer sent FIN */
+    int shut_wr;        /* we sent FIN */
+    int in_epoll;
+    uint32_t events;    /* registered in epoll */
+};
+
+struct lb_pair {
+    int ep;
+    int closed;
+    int bidx;           /* backend slot, -1 once released */
+    struct lb_worker *w;
+    struct lb_endpoint client;
+    struct lb_endpoint backend;
+    struct buf c2b;
+    struct buf b2c;
+    struct lb_pair *next_dead;
+    struct lb_pair *prev, *next;
+};
+
+/* closed in this batch, freed after it */
+static struct lb_pair *dead;
+/* open pairs, for the drain */
+static struct lb_pair *live;
+static int n_live;
+
+static struct lb_endpoint *other(struct lb_endpoint *e)
+{
+    struct lb_pair *p = e->pair;
+    return e == &p->client ? &p->backend : &p->client;
+}
+
+/* buffer filled from e */
+static struct buf *buf_from(struct lb_endpoint *e)
+{
+    struct lb_pair *p = e->pair;
+    return e == &p->client ? &p->c2b : &p->b2c;
+}
+
+static uint32_t wanted(struct lb_endpoint *e)
+{
+    uint32_t ev = 0;
+    const struct buf *out = buf_from(e);
+    const struct buf *in = buf_from(other(e));
+    if (!e->eof && out->len == 0)
+        ev |= EPOLLIN;
+    if (in->off < in->len)
+        ev |= EPOLLOUT;
+    return ev;
+}
+
+/* only place that closes a pair */
+static void pair_close(struct lb_pair *p)
+{
+    if (p->closed)
+        return;
+    p->closed = 1;
+    if (p->client.in_epoll)
+        epoll_ctl(p->ep, EPOLL_CTL_DEL, p->client.fd, NULL);
+    if (p->backend.in_epoll)
+        epoll_ctl(p->ep, EPOLL_CTL_DEL, p->backend.fd, NULL);
+    close(p->client.fd);
+    close(p->backend.fd);
+    if (p->bidx >= 0) {
+        lb_backend_release(&p->w->table, p->bidx);
+        atomic_fetch_sub_explicit(&p->w->table.shm->workers[p->w->idx].active_conns,
+                                  1, memory_order_relaxed);
+        p->bidx = -1;
+    }
+    if (p->prev != NULL)
+        p->prev->next = p->next;
+    else
+        live = p->next;
+    if (p->next != NULL)
+        p->next->prev = p->prev;
+    n_live--;
+    p->next_dead = dead;
+    dead = p;
+}
+
+int lb_relay_live(void)
+{
+    return n_live;
+}
+
+void lb_relay_close_all(void)
+{
+    while (live != NULL)
+        pair_close(live);
+}
+
+void lb_relay_reap(void)
+{
+    while (dead != NULL) {
+        struct lb_pair *p = dead;
+        dead = p->next_dead;
+        free(p);
+    }
+}
+
+/* MSG_NOSIGNAL: EPIPE instead of SIGPIPE */
+static int flush(struct buf *b, int fd)
+{
+    while (b->off < b->len) {
+        ssize_t n = send(fd, b->data + b->off, b->len - b->off, MSG_NOSIGNAL);
+        if (n == -1) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return 0;
+            return -1;
+        }
+        b->off += (size_t)n;
+    }
+    b->off = b->len = 0;
+    return 0;
+}
+
+/* from -> to, then pass the EOF on */
+static int pump(struct lb_endpoint *from, struct lb_endpoint *to)
+{
+    struct buf *b = buf_from(from);
+    if (flush(b, to->fd) == -1)
+        return -1;
+    if (from->eof && b->len == 0 && !to->shut_wr) {
+        if (shutdown(to->fd, SHUT_WR) == -1)
+            return -1;
+        to->shut_wr = 1;
+    }
+    return 0;
+}
+
+/* one read per event, LT reports again if more */
+static int fill(struct lb_endpoint *e)
+{
+    struct buf *b = buf_from(e);
+    ssize_t n;
+    do {
+        n = recv(e->fd, b->data, sizeof b->data, 0);
+    } while (n == -1 && errno == EINTR);
+    if (n == 0) {
+        e->eof = 1;
+        return 0;
+    }
+    if (n == -1)
+        return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+    b->len = (size_t)n;
+    b->off = 0;
+    /* bytes_out: sent to the backend, bytes_in: received from it */
+    struct lb_pair *p = e->pair;
+    struct lb_backend *bk = &p->w->table.shm->backends[p->bidx];
+    atomic_fetch_add_explicit(e == &p->client ? &bk->bytes_out : &bk->bytes_in,
+                              (uint64_t)n, memory_order_relaxed);
+    return 0;
+}
+
+static int update_interest(struct lb_endpoint *e)
+{
+    if (!e->in_epoll)
+        return 0;
+    uint32_t want = wanted(e);
+    /* both FINs done on this fd: EPOLLHUP would be reported forever */
+    if (want == 0 && e->eof && e->shut_wr) {
+        if (epoll_ctl(e->pair->ep, EPOLL_CTL_DEL, e->fd, NULL) == -1)
+            return -1;
+        e->in_epoll = 0;
+        return 0;
+    }
+    if (want == e->events)
+        return 0;
+    struct epoll_event ev = { .events = want, .data.ptr = e };
+    if (epoll_ctl(e->pair->ep, EPOLL_CTL_MOD, e->fd, &ev) == -1)
+        return -1;
+    e->events = want;
+    return 0;
+}
+
+void lb_relay_on_event(struct lb_endpoint *e, uint32_t events)
+{
+    struct lb_pair *p = e->pair;
+    if (p->closed)
+        return;
+    struct lb_endpoint *o = other(e);
+
+    if (events & EPOLLERR)
+        goto fail;
+    if ((events & (EPOLLIN | EPOLLHUP)) && !e->eof && buf_from(e)->len == 0)
+        if (fill(e) == -1)
+            goto fail;
+
+    if (pump(e, o) == -1 || pump(o, e) == -1)
+        goto fail;
+
+    if (e->shut_wr && o->shut_wr) {
+        pair_close(p);
+        return;
+    }
+    if (update_interest(e) == -1 || update_interest(o) == -1)
+        goto fail;
+    return;
+
+fail:
+    pair_close(p);
+}
+
+/* blocking with SO_SNDTIMEO as connect timeout; non-blocking in D6 */
+static int connect_backend(const struct sockaddr_in *backend, long timeout_ms)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd == -1)
+        return -1;
+    struct timeval tv = { .tv_sec = timeout_ms / 1000,
+                          .tv_usec = (timeout_ms % 1000) * 1000 };
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == -1
+        || connect(fd, (const struct sockaddr *)backend, sizeof *backend) == -1
+        || lb_set_nonblock(fd) == -1) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+static int add(struct lb_endpoint *e)
+{
+    e->events = wanted(e);
+    struct epoll_event ev = { .events = e->events, .data.ptr = e };
+    if (epoll_ctl(e->pair->ep, EPOLL_CTL_ADD, e->fd, &ev) == -1)
+        return -1;
+    e->in_epoll = 1;
+    return 0;
+}
+
+/* pick, connect, on failure exclude that backend and pick again */
+static int choose_backend(struct lb_worker *w, const struct sockaddr_in *client, int *bidx)
+{
+    uint64_t exclude = 0;
+    if (lb_worker_refresh(w) == -1 || w->ops == NULL)
+        return -1;
+    for (int tries = 0; tries < LB_CONNECT_TRIES; tries++) {
+        int i = w->ops->pick(w->sched, &w->table, client, exclude);
+        if (i == -1)
+            break;
+        int fd = connect_backend(&w->table.addr[i], w->connect_ms);
+        if (fd != -1) {
+            *bidx = i;
+            return fd;
+        }
+        fprintf(stderr, "lb_worker[%d]: connect %s: %s\n", w->idx,
+                w->table.name[i], strerror(errno));
+        atomic_fetch_add_explicit(&w->table.shm->backends[i].passive_failures,
+                                  1, memory_order_relaxed);
+        exclude |= (uint64_t)1 << i;
+    }
+    return -1;
+}
+
+struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
+                             const struct sockaddr_in *client)
+{
+    int bidx;
+    int bfd = choose_backend(w, client, &bidx);
+    if (bfd == -1) {
+        close(cfd);     /* no backend: client sees the close right away */
+        return NULL;
+    }
+    struct lb_pair *p = calloc(1, sizeof *p);
+    if (p == NULL) {
+        close(cfd);
+        close(bfd);
+        return NULL;
+    }
+    p->ep = ep;
+    p->w = w;
+    p->client.pair = p;
+    p->client.fd = cfd;
+    p->backend.pair = p;
+    p->backend.fd = bfd;
+
+    lb_backend_acquire(&w->table, bidx);
+    struct lb_worker_stats *ws = &w->table.shm->workers[w->idx];
+    atomic_fetch_add_explicit(&ws->active_conns, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ws->total_conns, 1, memory_order_relaxed);
+    p->bidx = bidx;
+    p->next = live;
+    if (live != NULL)
+        live->prev = p;
+    live = p;
+    n_live++;
+
+    if (add(&p->client) == -1 || add(&p->backend) == -1) {
+        perror("epoll_ctl ADD");
+        pair_close(p);
+        return NULL;
+    }
+    return p;
+}
