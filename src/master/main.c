@@ -1,8 +1,9 @@
 /* lb master: lb [--check] [--worker-bin <path>] [--worker-extra "<args>"]
  *              [--fd-audit | --fd-audit-leak] [--stop-timeout <ms>]
- *              [--dummy-thread before|after] [config]
+ *              [--dummy-thread before|after] [--hc-verbose] [config]
  * SIGINT/SIGTERM = stop, SIGHUP = reload the config, SIGCHLD = reap and respawn.
- * Signals are blocked first and read through a signalfd in an epoll loop (C4). */
+ * Signals are blocked first and read through a signalfd in an epoll loop (C4).
+ * Health checks (C5): a timerfd in the same loop produces jobs for the K pool threads. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "health.h"
 #include "reload.h"
 #include "shm.h"
 #include "supervisor.h"
@@ -32,6 +34,8 @@ struct master {
     struct lb_config     *cfg;
     struct lb_shm        *shm;
     int                   tfd;
+    struct lb_hc         *hc;
+    int                   hfd;
     long                  stop_ms;
     int                   stopping;
     int64_t               stop_start_ms;
@@ -78,6 +82,16 @@ static int setup_signals(sigset_t *orig)
 }
 
 enum { LOOP_CONTINUE, LOOP_FATAL };
+
+/* timer periodic: un tick de producator la fiecare interval_ms */
+static int arm_hc_timer(int hfd, long interval_ms)
+{
+    struct itimerspec its;
+    its.it_value.tv_sec = interval_ms / 1000;
+    its.it_value.tv_nsec = (interval_ms % 1000) * 1000000L;
+    its.it_interval = its.it_value;
+    return timerfd_settime(hfd, 0, &its, NULL);
+}
 
 static int start_stop(struct master *m, int sig, uint32_t from)
 {
@@ -133,9 +147,21 @@ static int handle_signals(int sfd, struct master *m)
                 break;
             }
             fprintf(stderr, "lb: SIGHUP from pid %u, reloading %s\n", si.ssi_pid, m->path);
-            if (lb_reload(m->path, m->cfg, m->shm) == -1) {
-                fprintf(stderr, "lb: fatal: cannot update shm: %s\n", strerror(errno));
-                return LOOP_FATAL;
+            {
+                /* table_mutex: un rezultat de check nu se scrie in mijlocul reload-ului */
+                lb_hc_lock(m->hc);
+                int rc = lb_reload(m->path, m->cfg, m->shm);
+                int saved = errno;
+                int rearm = rc == 0 && lb_hc_sync(m->hc, m->cfg);
+                lb_hc_unlock(m->hc);
+                if (rc == -1) {
+                    fprintf(stderr, "lb: fatal: cannot update shm: %s\n", strerror(saved));
+                    return LOOP_FATAL;
+                }
+                if (rearm && arm_hc_timer(m->hfd, m->cfg->hc_interval_ms) == -1) {
+                    fprintf(stderr, "lb: timerfd_settime: %s\n", strerror(errno));
+                    return LOOP_FATAL;
+                }
             }
             break;
         case SIGTERM:
@@ -148,6 +174,15 @@ static int handle_signals(int sfd, struct master *m)
             break;
         }
     }
+}
+
+static void handle_hc_timer(struct master *m)
+{
+    uint64_t expirations;
+    if (read(m->hfd, &expirations, sizeof expirations) != (ssize_t)sizeof expirations) {
+        return;
+    }
+    lb_hc_tick(m->hc);
 }
 
 static void handle_deadline(struct master *m)
@@ -239,7 +274,7 @@ static void usage(const char *prog)
 {
     fprintf(stderr, "usage: %s [--check] [--worker-bin <path>] [--worker-extra \"<args>\"]\n"
                     "          [--fd-audit | --fd-audit-leak] [--stop-timeout <ms>]\n"
-                    "          [--dummy-thread before|after] [config]\n", prog);
+                    "          [--dummy-thread before|after] [--hc-verbose] [config]\n", prog);
     exit(2);
 }
 
@@ -269,6 +304,7 @@ int main(int argc, char **argv)
     const char *worker_bin = NULL;
     const char *worker_extra = NULL;
     long stop_ms = STOP_DEADLINE_MS;
+    int hc_verbose = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--check") == 0) {
@@ -288,6 +324,8 @@ int main(int argc, char **argv)
             }
         } else if (strcmp(argv[i], "--dummy-thread") == 0 && i + 1 < argc) {
             i++;
+        } else if (strcmp(argv[i], "--hc-verbose") == 0) {
+            hc_verbose = 1;
         } else if (argv[i][0] == '-') {
             usage(argv[0]);
         } else {
@@ -330,10 +368,17 @@ int main(int argc, char **argv)
         fprintf(stderr, "lb: timerfd_create: %s\n", strerror(errno));
         return EXIT_FAILURE;
     }
+    int hfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (hfd == -1) {
+        fprintf(stderr, "lb: timerfd_create: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
     struct epoll_event ev = { .events = EPOLLIN, .data.fd = sfd };
     struct epoll_event tev = { .events = EPOLLIN, .data.fd = tfd };
+    struct epoll_event hev = { .events = EPOLLIN, .data.fd = hfd };
     if (epoll_ctl(ep, EPOLL_CTL_ADD, sfd, &ev) == -1 ||
-        epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &tev) == -1) {
+        epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &tev) == -1 ||
+        epoll_ctl(ep, EPOLL_CTL_ADD, hfd, &hev) == -1) {
         fprintf(stderr, "lb: epoll_ctl: %s\n", strerror(errno));
         return EXIT_FAILURE;
     }
@@ -353,9 +398,24 @@ int main(int argc, char **argv)
            (unsigned long long)atomic_load(&shm->generation), (int)getpid());
     fflush(stdout);
 
+    /* dupa setup_signals: threadurile pool-ului mostenesc masca blocata */
+    static struct lb_hc hc;
+    if (lb_hc_start(&hc, shm, &cfg, hc_verbose) == -1) {
+        fprintf(stderr, "lb: health checker: %s\n", strerror(errno));
+        lb_shm_destroy(shm, LB_SHM_NAME);
+        return EXIT_FAILURE;
+    }
+    if (arm_hc_timer(hfd, cfg.hc_interval_ms) == -1) {
+        fprintf(stderr, "lb: timerfd_settime: %s\n", strerror(errno));
+        lb_hc_stop(&hc);
+        lb_shm_destroy(shm, LB_SHM_NAME);
+        return EXIT_FAILURE;
+    }
+
     static struct lb_supervisor sup;
     int status = EXIT_SUCCESS;
     if (supervisor_init(&sup, &cfg, bin, LB_SHM_NAME, worker_extra, shm, &orig) == -1) {
+        lb_hc_stop(&hc);
         lb_shm_destroy(shm, LB_SHM_NAME);
         return EXIT_FAILURE;
     }
@@ -364,7 +424,7 @@ int main(int argc, char **argv)
 
     struct master m = {
         .sup = &sup, .path = path, .cfg = &cfg, .shm = shm,
-        .tfd = tfd, .stop_ms = stop_ms, .stopping = 0,
+        .tfd = tfd, .hc = &hc, .hfd = hfd, .stop_ms = stop_ms, .stopping = 0,
     };
     int fatal = 0;
     while (!fatal && !(m.stopping && supervisor_running(&sup) == 0)) {
@@ -386,6 +446,8 @@ int main(int argc, char **argv)
                 }
             } else if (evs[i].data.fd == tfd) {
                 handle_deadline(&m);
+            } else if (evs[i].data.fd == hfd) {
+                handle_hc_timer(&m);
             }
         }
         if (fatal) {
@@ -407,7 +469,13 @@ int main(int argc, char **argv)
 
     supervisor_stop_all(&sup, stop_ms);
 
+    int64_t hc_start = lb_now_ms();
+    lb_hc_stop(&hc);
+    fprintf(stderr, "lb: hc: %d threads joined in %lld ms\n",
+            LB_HC_THREADS, (long long)(lb_now_ms() - hc_start));
+
     close(ep);
+    close(hfd);
     close(tfd);
     close(sfd);
     for (int i = 0; i < 3; i++) {
