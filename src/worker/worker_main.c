@@ -50,7 +50,7 @@ int main(int argc, char **argv)
     if (w.idx < 0 || listen_s == NULL || shm_name == NULL || w.connect_ms == 0)
         return usage(argv[0]);
 
-    /* the master runs us with SIGTERM/SIGINT blocked: read them from a signalfd */
+    /* block before signalfd, else the default action kills us */
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGTERM);

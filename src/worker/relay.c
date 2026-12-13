@@ -178,6 +178,7 @@ static int fill(struct lb_endpoint *e)
         return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
     b->len = (size_t)n;
     b->off = 0;
+    /* bytes_out: sent to the backend, bytes_in: received from it */
     struct lb_pair *p = e->pair;
     struct lb_backend *bk = &p->w->table.shm->backends[p->bidx];
     atomic_fetch_add_explicit(e == &p->client ? &bk->bytes_out : &bk->bytes_in,
