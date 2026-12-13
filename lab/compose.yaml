@@ -1,0 +1,54 @@
+# T2 lab: lb (master + 2 workers) in front of 3 backends on one bridge.
+# lb.conf needs IPv4 addresses, so every container has a fixed one.
+x-lab-image: &lab
+  image: lb-lab
+  init: true
+
+services:
+  lb:
+    <<: *lab
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./:/etc/lb:ro     # the directory, so an edit + SIGHUP is seen
+    depends_on: [web1, web2, web3]
+    networks:
+      lab:
+        ipv4_address: 172.28.0.10
+
+  web1:
+    <<: *lab
+    command: ["backend", "1", "9000", "--bind", "0.0.0.0"]
+    networks:
+      lab:
+        ipv4_address: 172.28.0.11
+
+  web2:
+    <<: *lab
+    command: ["backend", "2", "9000", "--bind", "0.0.0.0", "--delay", "${WEB2_DELAY:-0}"]
+    networks:
+      lab:
+        ipv4_address: 172.28.0.12
+
+  web3:
+    <<: *lab
+    command: ["backend", "3", "9000", "--bind", "0.0.0.0"]
+    networks:
+      lab:
+        ipv4_address: 172.28.0.13
+
+  client:
+    <<: *lab
+    command: ["sleep", "infinity"]
+    networks:
+      lab:
+        ipv4_address: 172.28.0.100
+
+networks:
+  lab:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
