@@ -1,7 +1,7 @@
 /* Stub worker (C2, C3): se ataseaza la regiune si o afiseaza.
  *   stub_worker [--worker <i> --listen <ip:port> --shm <nume> --connect-timeout <ms> --idle-timeout <ms>]
  *               [--bump <slot>] [--lock-and-die] [--crash-after <s>] [--exit-after <s> <cod>] [--ignore-term]
- *               [--drain-ms <ms>]
+ *               [--drain-ms <ms>] [--set-state <slot> disabled|drain|up]
  * Test de versiune: compileaza cu -DSTUB_EXPECT_VERSION=2 (comanda e in documentul C1-C2). */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -39,7 +39,7 @@ static void usage(const char *prog)
                     "       [--connect-timeout <ms>] [--idle-timeout <ms>]\n"
                     "       [--bump <slot>] [--lock-and-die]\n"
                     "       [--crash-after <s>] [--exit-after <s> <code>] [--ignore-term]\n"
-                    "       [--drain-ms <ms>]\n", prog);
+                    "       [--drain-ms <ms>] [--set-state <slot> disabled|drain|up]\n", prog);
     exit(2);
 }
 
@@ -124,6 +124,36 @@ static const char *algo_name(int a)
     }
 }
 
+/* starile nu cresc generation (sunt citite live): le comparam cu ultima afisare */
+static int states_changed(struct lb_shm *shm, const struct local_copy *lc, int last[][2])
+{
+    int changed = 0;
+    for (uint32_t i = 0; i < LB_MAX_BACKENDS; i++) {
+        int h = lc->in_use[i] ? atomic_load_explicit(&shm->backends[i].health_state, memory_order_relaxed) : -1;
+        int a = lc->in_use[i] ? atomic_load_explicit(&shm->backends[i].admin_state, memory_order_relaxed) : -1;
+        if (h != last[i][0] || a != last[i][1]) {
+            last[i][0] = h;
+            last[i][1] = a;
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+static int parse_admin(const char *s)
+{
+    if (strcmp(s, "disabled") == 0) {
+        return LB_ADMIN_DISABLED;
+    }
+    if (strcmp(s, "drain") == 0) {
+        return LB_ADMIN_DRAIN;
+    }
+    if (strcmp(s, "up") == 0 || strcmp(s, "enabled") == 0) {
+        return LB_ADMIN_ENABLED;
+    }
+    return -1;
+}
+
 static void print_table(struct lb_shm *shm, const struct local_copy *lc)
 {
     printf("generation %llu, algorithm %s, backend_count %u\n",
@@ -160,6 +190,8 @@ int main(int argc, char **argv)
     long exit_after = -1, exit_code = 0;
     int ignore_term = 0;
     long drain_ms = 0;
+    long state_slot = -1;
+    int state_value = -1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) {
@@ -181,6 +213,13 @@ int main(int argc, char **argv)
             exit_code  = arg_long(argv[0], "--exit-after", argv[++i], 0, 255);
         } else if (strcmp(argv[i], "--ignore-term") == 0) {
             ignore_term = 1;
+        } else if (strcmp(argv[i], "--set-state") == 0 && i + 2 < argc) {
+            state_slot = arg_long(argv[0], "--set-state", argv[++i], 0, LB_MAX_BACKENDS - 1);
+            state_value = parse_admin(argv[++i]);
+            if (state_value == -1) {
+                fprintf(stderr, "stub: --set-state needs disabled, drain or up\n");
+                usage(argv[0]);
+            }
         } else if (strcmp(argv[i], "--drain-ms") == 0 && i + 1 < argc) {
             drain_ms = arg_long(argv[0], "--drain-ms", argv[++i], 0, 600000);
         } else {
@@ -245,6 +284,14 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* C5: in locul lui lbctl (C6), o singura scriere atomica in admin_state */
+    if (state_slot >= 0) {
+        atomic_store_explicit(&shm->backends[state_slot].admin_state, state_value, memory_order_relaxed);
+        printf("stub: slot %ld admin_state -> %s\n", state_slot, admin_name(state_value));
+        munmap(p, lb_shm_size());
+        return 0;
+    }
+
     if (lock_and_die) {
         int rc = lb_shm_lock(shm, NULL, NULL);
         if (rc != 0) {
@@ -277,6 +324,8 @@ int main(int argc, char **argv)
 
     struct local_copy lc;
     memset(&lc, 0, sizeof lc);
+    int last_states[LB_MAX_BACKENDS][2];
+    memset(last_states, 0xff, sizeof last_states);
     int ret = 0;
 
     int draining = 0;
@@ -300,6 +349,9 @@ int main(int argc, char **argv)
                 ret = 1;
                 break;
             }
+        }
+        if (states_changed(shm, &lc, last_states)) {
+            changed = 1;
         }
         if (worker < 0 || changed) {
             if (worker >= 0) {
