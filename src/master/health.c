@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "health.h"
+#include "log.h"
 #include "supervisor.h"
 
 int hc_check(const struct sockaddr_in *a, int timeout_ms)
@@ -75,7 +76,7 @@ static void apply_result(struct lb_hc *hc, const struct lb_job *j, int ok, int e
     struct lb_hc_slot *sl = &hc->slot[j->slot];
     if (j->epoch != sl->epoch) {
         hc->stale++;
-        fprintf(stderr, "lb: hc: [%d] stale result discarded (slot changed by reload)\n", j->slot);
+        lb_log(LB_LOG_DEBUG, "hc: [%d] stale result discarded (slot changed by reload)", j->slot);
         return;
     }
     sl->pending = 0;
@@ -97,10 +98,8 @@ static void apply_result(struct lb_hc *hc, const struct lb_job *j, int ok, int e
     /* strerror_r (varianta GNU): strerror nu e garantat thread-safe */
     char buf[128];
     const char *why = ok ? "ok" : strerror_r(err, buf, sizeof buf);
-    if (hc->verbose) {
-        fprintf(stderr, "lb: hc: [%d] %s %s (ok %u, fail %u) tid %d\n", j->slot, sl->name, why,
-                b->hc_consecutive_ok, b->hc_consecutive_fail, (int)gettid());
-    }
+    lb_log(hc->verbose ? LB_LOG_INFO : LB_LOG_DEBUG, "hc: [%d] %s %s (ok %u, fail %u) tid %d",
+           j->slot, sl->name, why, b->hc_consecutive_ok, b->hc_consecutive_fail, (int)gettid());
 
     /* histerezis: DOWN dupa fall esecuri la rand, UP dupa rise succese la rand */
     int cur = atomic_load_explicit(&b->health_state, memory_order_relaxed);
@@ -119,12 +118,12 @@ static void apply_result(struct lb_hc *hc, const struct lb_job *j, int ok, int e
     int admin = atomic_load_explicit(&b->admin_state, memory_order_relaxed);
     char ip[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &sl->addr.sin_addr, ip, sizeof ip);
-    fprintf(stderr, "lb: hc: [%d] %s %s:%u %s -> %s after %u %s (%s)%s%s%s\n",
-            j->slot, sl->name, ip, ntohs(sl->addr.sin_port), health_name(cur), health_name(next),
-            ok ? b->hc_consecutive_ok : b->hc_consecutive_fail, ok ? "successes" : "failures", why,
-            admin != LB_ADMIN_ENABLED ? ", admin " : "",
-            admin != LB_ADMIN_ENABLED ? admin_name(admin) : "",
-            admin != LB_ADMIN_ENABLED ? " wins, health result kept aside" : "");
+    lb_log(ok ? LB_LOG_INFO : LB_LOG_WARN, "hc: [%d] %s %s:%u %s -> %s after %u %s (%s)%s%s%s",
+           j->slot, sl->name, ip, ntohs(sl->addr.sin_port), health_name(cur), health_name(next),
+           ok ? b->hc_consecutive_ok : b->hc_consecutive_fail, ok ? "successes" : "failures", why,
+           admin != LB_ADMIN_ENABLED ? ", admin " : "",
+           admin != LB_ADMIN_ENABLED ? admin_name(admin) : "",
+           admin != LB_ADMIN_ENABLED ? " wins, health result kept aside" : "");
 }
 
 static void *hc_thread(void *arg)
@@ -208,7 +207,7 @@ int lb_hc_tick(struct lb_hc *hc)
             queued++;
         } else if (rc == 1) {
             hc->skipped++;
-            fprintf(stderr, "lb: hc: queue full, [%d] %s skipped this round\n", s, sl->name);
+            lb_log(LB_LOG_WARN, "hc: queue full, [%d] %s skipped this round", s, sl->name);
         }
     }
     pthread_mutex_unlock(&hc->table_mutex);
@@ -248,11 +247,11 @@ int lb_hc_start(struct lb_hc *hc, struct lb_shm *shm, const struct lb_config *cf
     }
 
     long rounds = (cfg->n_backends + LB_HC_THREADS - 1) / LB_HC_THREADS;
-    fprintf(stderr, "lb: hc: %d threads, interval %ld ms, timeout %ld ms, rise %d, fall %d\n",
-            hc->n_threads, hc->interval_ms, hc->timeout_ms, hc->rise, hc->fall);
+    lb_log(LB_LOG_INFO, "hc: %d threads, interval %ld ms, timeout %ld ms, rise %d, fall %d",
+           hc->n_threads, hc->interval_ms, hc->timeout_ms, hc->rise, hc->fall);
     if (rounds * hc->timeout_ms >= hc->interval_ms) {
-        fprintf(stderr, "lb: hc: warning: %ld * %ld ms >= interval, a round of timeouts is late\n",
-                rounds, hc->timeout_ms);
+        lb_log(LB_LOG_WARN, "hc: %ld * %ld ms >= interval, a round of timeouts is late",
+               rounds, hc->timeout_ms);
     }
     return 0;
 }

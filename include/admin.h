@@ -7,12 +7,13 @@
 
 #include "config.h"
 #include "lb_shm.h"
+#include "stats.h"
 #include "supervisor.h"
 
 #define LB_ADMIN_MAX_CLIENTS 8
 #define LB_ADMIN_LINE_LEN    512
-/* 64 de linii sub 256 de octeti + linia de status */
-#define LB_ADMIN_OUT_LEN     (64 * 256 + 512)
+/* 64 de linii sub 320 de octeti + antetul si linia de status */
+#define LB_ADMIN_OUT_LEN     (64 * 320 + 512)
 /* pentru toata conversatia, nu se prelungeste la fiecare octet */
 #define LB_ADMIN_TIMEOUT_MS  5000
 
@@ -22,6 +23,7 @@ typedef int (*lb_admin_reload_fn)(void *arg, char *err, size_t errlen);
 struct lb_admin_ctx {
     struct lb_shm              *shm;
     const struct lb_supervisor *sup;
+    const struct lb_stats      *stats;
     lb_admin_reload_fn          reload;
     void                       *reload_arg;
 };

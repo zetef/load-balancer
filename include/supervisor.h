@@ -53,6 +53,7 @@ struct lb_supervisor {
     char listen[LB_SUP_ARG_LEN];
     char connect_ms[LB_SUP_ARG_LEN];
     char idle_ms[LB_SUP_ARG_LEN];
+    char log_level[LB_SUP_ARG_LEN];
     char extra[LB_SUP_MAX_EXTRA][LB_SUP_ARG_LEN];
     int  n_extra;
 };

@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "shm.h"
 
 size_t lb_shm_size(void)
@@ -51,18 +52,18 @@ int lb_shm_lock(struct lb_shm *shm, lb_shm_repair_fn repair, const void *arg)
         return 0;
     }
     if (rc != EOWNERDEAD) {
-        fprintf(stderr, "lb: shm lock failed: %s\n", strerror(rc));
+        lb_log(LB_LOG_ERROR, "shm lock failed: %s", strerror(rc));
         return rc;
     }
 
-    fprintf(stderr, "lb: shm lock: EOWNERDEAD (previous owner died), recovering\n");
+    lb_log(LB_LOG_WARN, "shm lock: EOWNERDEAD (previous owner died), recovering");
     if (repair != NULL) {
         repair(shm, arg);
     }
     /* obligatoriu inainte de unlock, altfel ENOTRECOVERABLE pentru totdeauna */
     rc = pthread_mutex_consistent(&shm->lock);
     if (rc != 0) {
-        fprintf(stderr, "lb: pthread_mutex_consistent: %s\n", strerror(rc));
+        lb_log(LB_LOG_ERROR, "pthread_mutex_consistent: %s", strerror(rc));
         pthread_mutex_unlock(&shm->lock);
         return rc;
     }
@@ -73,7 +74,7 @@ int lb_shm_unlock(struct lb_shm *shm)
 {
     int rc = pthread_mutex_unlock(&shm->lock);
     if (rc != 0) {
-        fprintf(stderr, "lb: shm unlock failed: %s\n", strerror(rc));
+        lb_log(LB_LOG_ERROR, "shm unlock failed: %s", strerror(rc));
     }
     return rc;
 }
@@ -140,8 +141,8 @@ static int open_exclusive(const char *name)
     }
 
     /* ramasa de la un master omorat cu kill -9 (decizia 9) */
-    fprintf(stderr, "lb: stale shm region %s found (previous master did not exit cleanly), removing it\n",
-            name);
+    lb_log(LB_LOG_WARN, "stale shm region %s found (previous master did not exit cleanly), removing it",
+           name);
     if (shm_unlink(name) == -1 && errno != ENOENT) {
         return -1;
     }

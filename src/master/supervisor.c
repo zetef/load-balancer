@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "supervisor.h"
 
 int64_t lb_now_ms(void)
@@ -40,7 +41,7 @@ int supervisor_init(struct lb_supervisor *s, const struct lb_config *cfg,
 {
     memset(s, 0, sizeof *s);
     if (cfg->workers < 1 || cfg->workers > LB_MAX_WORKERS) {
-        fprintf(stderr, "lb: supervisor: workers must be 1..%d\n", LB_MAX_WORKERS);
+        lb_log(LB_LOG_ERROR, "supervisor: workers must be 1..%d", LB_MAX_WORKERS);
         return -1;
     }
     s->n = cfg->workers;
@@ -50,35 +51,36 @@ int supervisor_init(struct lb_supervisor *s, const struct lb_config *cfg,
 
     int n = snprintf(s->bin, sizeof s->bin, "%s", bin);
     if (n < 0 || (size_t)n >= sizeof s->bin) {
-        fprintf(stderr, "lb: supervisor: worker path too long\n");
+        lb_log(LB_LOG_ERROR, "supervisor: worker path too long");
         return -1;
     }
     if (copy_arg(s->shm_name, shm_name) == -1) {
-        fprintf(stderr, "lb: supervisor: shm name too long\n");
+        lb_log(LB_LOG_ERROR, "supervisor: shm name too long");
         return -1;
     }
 
     char ip[INET_ADDRSTRLEN];
     if (inet_ntop(AF_INET, &cfg->listen.sin_addr, ip, sizeof ip) == NULL) {
-        fprintf(stderr, "lb: supervisor: inet_ntop: %s\n", strerror(errno));
+        lb_log(LB_LOG_ERROR, "supervisor: inet_ntop: %s", strerror(errno));
         return -1;
     }
     snprintf(s->listen, sizeof s->listen, "%s:%u", ip, ntohs(cfg->listen.sin_port));
     snprintf(s->connect_ms, sizeof s->connect_ms, "%ld", cfg->connect_timeout_ms);
     snprintf(s->idle_ms, sizeof s->idle_ms, "%ld", cfg->idle_timeout_ms);
+    snprintf(s->log_level, sizeof s->log_level, "%s", lb_log_level_name(cfg->log_level));
 
     if (extra != NULL) {
         char buf[LB_SUP_MAX_EXTRA * LB_SUP_ARG_LEN];
         n = snprintf(buf, sizeof buf, "%s", extra);
         if (n < 0 || (size_t)n >= sizeof buf) {
-            fprintf(stderr, "lb: supervisor: --worker-extra too long\n");
+            lb_log(LB_LOG_ERROR, "supervisor: --worker-extra too long");
             return -1;
         }
         char *save = NULL;
         for (char *tok = strtok_r(buf, " ", &save); tok != NULL; tok = strtok_r(NULL, " ", &save)) {
             if (s->n_extra == LB_SUP_MAX_EXTRA || copy_arg(s->extra[s->n_extra], tok) == -1) {
-                fprintf(stderr, "lb: supervisor: --worker-extra: at most %d words of %d characters\n",
-                        LB_SUP_MAX_EXTRA, LB_SUP_ARG_LEN - 1);
+                lb_log(LB_LOG_ERROR, "supervisor: --worker-extra: at most %d words of %d characters",
+                       LB_SUP_MAX_EXTRA, LB_SUP_ARG_LEN - 1);
                 return -1;
             }
             s->n_extra++;
@@ -100,7 +102,7 @@ int supervisor_spawn(struct lb_supervisor *s, int slot)
 
     char idx[16];
     snprintf(idx, sizeof idx, "%d", slot);
-    char *argv[12 + LB_SUP_MAX_EXTRA];
+    char *argv[14 + LB_SUP_MAX_EXTRA];
     int a = 0;
     argv[a++] = s->bin;
     argv[a++] = "--worker";
@@ -113,6 +115,8 @@ int supervisor_spawn(struct lb_supervisor *s, int slot)
     argv[a++] = s->connect_ms;
     argv[a++] = "--idle-timeout";
     argv[a++] = s->idle_ms;
+    argv[a++] = "--log-level";
+    argv[a++] = s->log_level;
     for (int i = 0; i < s->n_extra; i++) {
         argv[a++] = s->extra[i];
     }
@@ -128,7 +132,7 @@ int supervisor_spawn(struct lb_supervisor *s, int slot)
         int saved = errno;
         w->state = LB_SLOT_WAITING;
         w->restart_at_ms = lb_now_ms() + supervisor_backoff_ms(w->backoff_k);
-        fprintf(stderr, "lb: worker %d: fork: %s, retrying later\n", slot, strerror(saved));
+        lb_log(LB_LOG_ERROR, "worker %d: fork: %s, retrying later", slot, strerror(saved));
         return -1;
     }
 
@@ -147,6 +151,7 @@ int supervisor_spawn(struct lb_supervisor *s, int slot)
             _exit(126);
         }
         execv(s->bin, argv);
+        /* fara lb_log: vsnprintf si gmtime_r nu sunt async-signal-safe */
         static const char msg[] = "lb: worker exec failed\n";
         ssize_t r = write(STDERR_FILENO, msg, sizeof msg - 1);
         (void)r;
@@ -160,7 +165,7 @@ int supervisor_spawn(struct lb_supervisor *s, int slot)
         s->shm->workers[slot].pid = pid;
         s->shm->workers[slot].restarts = w->restarts;
     }
-    fprintf(stderr, "lb: worker %d started, pid %d\n", slot, (int)pid);
+    lb_log(LB_LOG_INFO, "worker %d started, pid %d", slot, (int)pid);
     return 0;
 }
 
@@ -175,18 +180,20 @@ int supervisor_start_all(struct lb_supervisor *s)
     return ret;
 }
 
-static void log_exit(int slot, pid_t pid, int status, int64_t ran_ms)
+/* la oprire, iesirea cu 0 e normala; altfel un worker nu are voie sa dispara */
+static void log_exit(int slot, pid_t pid, int status, int64_t ran_ms, int stopping)
 {
+    enum lb_log_level level = !stopping ? LB_LOG_ERROR : status == 0 ? LB_LOG_INFO : LB_LOG_WARN;
     if (WIFEXITED(status)) {
-        fprintf(stderr, "lb: worker %d pid %d exited with %d after %lld ms\n",
-                slot, (int)pid, WEXITSTATUS(status), (long long)ran_ms);
+        lb_log(level, "worker %d pid %d exited with %d after %lld ms",
+               slot, (int)pid, WEXITSTATUS(status), (long long)ran_ms);
     } else if (WIFSIGNALED(status)) {
-        fprintf(stderr, "lb: worker %d pid %d killed by signal %d (%s)%s after %lld ms\n",
-                slot, (int)pid, WTERMSIG(status), strsignal(WTERMSIG(status)),
-                WCOREDUMP(status) ? ", core dumped" : "", (long long)ran_ms);
+        lb_log(level, "worker %d pid %d killed by signal %d (%s)%s after %lld ms",
+               slot, (int)pid, WTERMSIG(status), strsignal(WTERMSIG(status)),
+               WCOREDUMP(status) ? ", core dumped" : "", (long long)ran_ms);
     } else {
-        fprintf(stderr, "lb: worker %d pid %d changed state (status 0x%x)\n",
-                slot, (int)pid, (unsigned)status);
+        lb_log(level, "worker %d pid %d changed state (status 0x%x)",
+               slot, (int)pid, (unsigned)status);
     }
 }
 
@@ -195,7 +202,7 @@ void supervisor_on_exit(struct lb_supervisor *s, int slot, int status, int64_t n
     struct lb_worker_slot *w = &s->slots[slot];
     int64_t ran = now_ms - w->started_ms;
 
-    log_exit(slot, w->pid, status, ran);
+    log_exit(slot, w->pid, status, ran, s->stopping);
     w->last_status = status;
     w->pid = 0;
     if (s->shm != NULL) {
@@ -218,8 +225,8 @@ void supervisor_on_exit(struct lb_supervisor *s, int slot, int status, int64_t n
     w->loop_count++;
     if (w->loop_count >= LB_SUP_LOOP_LIMIT) {
         w->state = LB_SLOT_GAVE_UP;
-        fprintf(stderr, "lb: worker %d: crash loop (%u exits in %lld ms), giving up on this slot\n",
-                slot, w->loop_count, (long long)(now_ms - w->loop_start_ms));
+        lb_log(LB_LOG_ERROR, "worker %d: crash loop (%u exits in %lld ms), giving up on this slot",
+               slot, w->loop_count, (long long)(now_ms - w->loop_start_ms));
         return;
     }
 
@@ -229,7 +236,7 @@ void supervisor_on_exit(struct lb_supervisor *s, int slot, int status, int64_t n
     }
     w->state = LB_SLOT_WAITING;
     w->restart_at_ms = now_ms + delay;
-    fprintf(stderr, "lb: worker %d: restart in %ld ms\n", slot, delay);
+    lb_log(LB_LOG_INFO, "worker %d: restart in %ld ms", slot, delay);
 }
 
 static int find_slot(const struct lb_supervisor *s, pid_t pid)
@@ -253,7 +260,7 @@ int supervisor_reap(struct lb_supervisor *s)
             if (slot >= 0) {
                 supervisor_on_exit(s, slot, status, lb_now_ms());
             } else {
-                fprintf(stderr, "lb: reaped unknown child pid %d\n", (int)pid);
+                lb_log(LB_LOG_WARN, "reaped unknown child pid %d", (int)pid);
             }
             reaped++;
             continue;
@@ -267,14 +274,14 @@ int supervisor_reap(struct lb_supervisor *s)
         if (errno == ECHILD) {
             for (int i = 0; i < s->n; i++) {
                 if (s->slots[i].state == LB_SLOT_RUNNING) {
-                    fprintf(stderr, "lb: worker %d pid %d vanished\n", i, (int)s->slots[i].pid);
+                    lb_log(LB_LOG_WARN, "worker %d pid %d vanished", i, (int)s->slots[i].pid);
                     s->slots[i].state = LB_SLOT_EMPTY;
                     s->slots[i].pid = 0;
                 }
             }
             break;
         }
-        fprintf(stderr, "lb: waitpid: %s\n", strerror(errno));
+        lb_log(LB_LOG_ERROR, "waitpid: %s", strerror(errno));
         break;
     }
     return reaped;
@@ -344,7 +351,7 @@ static void kill_running(const struct lb_supervisor *s, int sig)
     for (int i = 0; i < s->n; i++) {
         const struct lb_worker_slot *w = &s->slots[i];
         if (w->state == LB_SLOT_RUNNING && kill(w->pid, sig) == -1 && errno != ESRCH) {
-            fprintf(stderr, "lb: kill worker %d pid %d: %s\n", i, (int)w->pid, strerror(errno));
+            lb_log(LB_LOG_ERROR, "kill worker %d pid %d: %s", i, (int)w->pid, strerror(errno));
         }
     }
 }
@@ -374,8 +381,8 @@ void supervisor_kill_all(struct lb_supervisor *s, const char *why)
 {
     for (int i = 0; i < s->n; i++) {
         if (s->slots[i].state == LB_SLOT_RUNNING) {
-            fprintf(stderr, "lb: worker %d pid %d still running (%s), SIGKILL\n",
-                    i, (int)s->slots[i].pid, why);
+            lb_log(LB_LOG_WARN, "worker %d pid %d still running (%s), SIGKILL",
+                   i, (int)s->slots[i].pid, why);
         }
     }
     kill_running(s, SIGKILL);
@@ -395,8 +402,8 @@ void supervisor_stop_all(struct lb_supervisor *s, long deadline_ms)
     if (supervisor_running(s) > 0) {
         for (int i = 0; i < s->n; i++) {
             if (s->slots[i].state == LB_SLOT_RUNNING) {
-                fprintf(stderr, "lb: worker %d pid %d did not stop in %ld ms, SIGKILL\n",
-                        i, (int)s->slots[i].pid, deadline_ms);
+                lb_log(LB_LOG_WARN, "worker %d pid %d did not stop in %ld ms, SIGKILL",
+                       i, (int)s->slots[i].pid, deadline_ms);
             }
         }
         kill_running(s, SIGKILL);

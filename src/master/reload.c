@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "log.h"
 #include "reload.h"
 #include "shm.h"
 
@@ -137,27 +138,32 @@ int lb_reload_apply(struct lb_shm *shm, const struct lb_reload_plan *p)
     return lb_shm_unlock(shm);
 }
 
-/* decizia 14 */
+/* deciziile 14 si 18 */
 static void keep_restart_fields(const struct lb_config *cur, struct lb_config *nw)
 {
     if (cur->listen.sin_addr.s_addr != nw->listen.sin_addr.s_addr ||
         cur->listen.sin_port != nw->listen.sin_port) {
-        fprintf(stderr, "lb: reload: listen changed, needs a restart, ignored\n");
+        lb_log(LB_LOG_WARN, "reload: listen changed, needs a restart, ignored");
         nw->listen = cur->listen;
     }
     if (cur->workers != nw->workers) {
-        fprintf(stderr, "lb: reload: workers changed, needs a restart, ignored\n");
+        lb_log(LB_LOG_WARN, "reload: workers changed, needs a restart, ignored");
         nw->workers = cur->workers;
     }
     if (cur->connect_timeout_ms != nw->connect_timeout_ms ||
         cur->idle_timeout_ms != nw->idle_timeout_ms) {
-        fprintf(stderr, "lb: reload: timeout changed, needs a restart, ignored\n");
+        lb_log(LB_LOG_WARN, "reload: timeout changed, needs a restart, ignored");
         nw->connect_timeout_ms = cur->connect_timeout_ms;
         nw->idle_timeout_ms = cur->idle_timeout_ms;
     }
     if (strcmp(cur->admin_socket, nw->admin_socket) != 0) {
-        fprintf(stderr, "lb: reload: admin_socket changed, needs a restart, ignored\n");
+        lb_log(LB_LOG_WARN, "reload: admin_socket changed, needs a restart, ignored");
         memcpy(nw->admin_socket, cur->admin_socket, sizeof nw->admin_socket);
+    }
+    if (cur->log_level != nw->log_level || strcmp(cur->log_file, nw->log_file) != 0) {
+        lb_log(LB_LOG_WARN, "reload: log_level or log_file changed, needs a restart, ignored");
+        nw->log_level = cur->log_level;
+        memcpy(nw->log_file, cur->log_file, sizeof nw->log_file);
     }
 }
 
@@ -173,24 +179,24 @@ static void log_plan(const struct lb_shm *shm, const struct lb_reload_plan *p)
         case LB_PLAN_KEEP:
             if (old->weight != nb->weight || old->addr.sin_addr.s_addr != nb->addr.sin_addr.s_addr ||
                 old->addr.sin_port != nb->addr.sin_port) {
-                fprintf(stderr, "lb: reload:   [%d] %s updated: %s:%u weight %u\n",
-                        s, nb->name, ip, ntohs(nb->addr.sin_port), nb->weight);
+                lb_log(LB_LOG_INFO, "reload:   [%d] %s updated: %s:%u weight %u",
+                       s, nb->name, ip, ntohs(nb->addr.sin_port), nb->weight);
             } else {
-                fprintf(stderr, "lb: reload:   [%d] %s kept\n", s, nb->name);
+                lb_log(LB_LOG_INFO, "reload:   [%d] %s kept", s, nb->name);
             }
             break;
         case LB_PLAN_ADD:
-            fprintf(stderr, "lb: reload:   [%d] %s added: %s:%u weight %u\n",
-                    s, nb->name, ip, ntohs(nb->addr.sin_port), nb->weight);
+            lb_log(LB_LOG_INFO, "reload:   [%d] %s added: %s:%u weight %u",
+                   s, nb->name, ip, ntohs(nb->addr.sin_port), nb->weight);
             break;
         case LB_PLAN_REMOVE:
-            fprintf(stderr, "lb: reload:   [%d] %s removed, active_conns %u%s\n", s, old->name,
-                    active(shm, s), active(shm, s) ? " (slot reused only at 0)" : "");
+            lb_log(LB_LOG_INFO, "reload:   [%d] %s removed, active_conns %u%s", s, old->name,
+                   active(shm, s), active(shm, s) ? " (slot reused only at 0)" : "");
             break;
         default:
             if (active(shm, s) > 0) {
-                fprintf(stderr, "lb: reload:   [%d] %s still draining, active_conns %u\n",
-                        s, old->name, active(shm, s));
+                lb_log(LB_LOG_INFO, "reload:   [%d] %s still draining, active_conns %u",
+                       s, old->name, active(shm, s));
             }
             break;
         }
@@ -203,20 +209,20 @@ int lb_reload(const char *path, struct lb_config *cur, struct lb_shm *shm, char 
     struct lb_config nw;
 
     if (lb_config_load(path, &nw, err, errlen) == -1) {
-        fprintf(stderr, "lb: reload rejected: %s (generation stays %llu)\n", err, gen);
+        lb_log(LB_LOG_ERROR, "reload rejected: %s (generation stays %llu)", err, gen);
         return 1;
     }
     keep_restart_fields(cur, &nw);
 
     struct lb_reload_plan plan;
     if (lb_reload_plan(shm, &nw, &plan, err, errlen) == -1) {
-        fprintf(stderr, "lb: reload rejected: %s (generation stays %llu)\n", err, gen);
+        lb_log(LB_LOG_ERROR, "reload rejected: %s (generation stays %llu)", err, gen);
         return 1;
     }
     if (plan.algorithm != atomic_load_explicit(&shm->algorithm, memory_order_relaxed)) {
-        fprintf(stderr, "lb: reload: algorithm %s -> %s\n",
-                algo_name(atomic_load_explicit(&shm->algorithm, memory_order_relaxed)),
-                algo_name(plan.algorithm));
+        lb_log(LB_LOG_INFO, "reload: algorithm %s -> %s",
+               algo_name(atomic_load_explicit(&shm->algorithm, memory_order_relaxed)),
+               algo_name(plan.algorithm));
     }
     log_plan(shm, &plan);
 
@@ -226,8 +232,8 @@ int lb_reload(const char *path, struct lb_config *cur, struct lb_shm *shm, char 
         return -1;
     }
     *cur = nw;
-    fprintf(stderr, "lb: reload done: generation %llu, %d kept, %d added, %d removed\n",
-            (unsigned long long)atomic_load_explicit(&shm->generation, memory_order_relaxed),
-            plan.kept, plan.added, plan.removed);
+    lb_log(LB_LOG_INFO, "reload done: generation %llu, %d kept, %d added, %d removed",
+           (unsigned long long)atomic_load_explicit(&shm->generation, memory_order_relaxed),
+           plan.kept, plan.added, plan.removed);
     return 0;
 }
