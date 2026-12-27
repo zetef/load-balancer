@@ -95,6 +95,7 @@ static void config_defaults(struct lb_config *c)
     c->hc_fall            = 3;
     c->connect_timeout_ms = 500;
     c->idle_timeout_ms    = 30000;
+    c->log_level          = LB_LOG_INFO;
 
     snprintf(c->admin_socket, sizeof c->admin_socket, "%s", LB_ADMIN_SOCKET_DEFAULT); //strncpy
 }
@@ -275,6 +276,28 @@ static int parse_admin_socket(struct parse_ctx *ctx, char **tok, int ntok)
     return 0;
 }
 
+static int parse_log_level(struct parse_ctx *ctx, char **tok, int ntok)
+{
+    if(ntok != 2) {
+        return set_err(ctx, "log_level needs 1 argument, got %d", ntok - 1);
+    }
+    if(lb_log_parse_level(tok[1], &ctx->cfg->log_level) != 0) {
+        return set_err(ctx, "log_level must be error, warn, info or debug, got '%s'", tok[1]);
+    }
+    return 0;
+}
+
+static int parse_log_file(struct parse_ctx *ctx, char **tok, int ntok)
+{
+    if(ntok != 2) {
+        return set_err(ctx, "log_file needs 1 argument, got %d", ntok - 1);
+    }
+    if(strlen(tok[1]) >= LB_LOG_PATH_LEN) {
+        return set_err(ctx, "log_file path too long (max %d characters)", LB_LOG_PATH_LEN - 1);
+    }
+    snprintf(ctx->cfg->log_file, sizeof ctx->cfg->log_file, "%s", tok[1]);
+    return 0;
+}
 
 /* Tabela de directive: numele -> functia care o parseaza */
 typedef int (*directive_fn)(struct parse_ctx *ctx, char **tok, int ntok);
@@ -290,6 +313,8 @@ static const struct {
     { "health",       parse_health },
     { "timeout",      parse_timeout },
     { "admin_socket", parse_admin_socket },
+    { "log_level",    parse_log_level },
+    { "log_file",     parse_log_file },
 };
 
 /* Cauta tok[0] in tabela si apeleaza handler-ul. */

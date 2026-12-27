@@ -12,8 +12,8 @@
 
 #include <errno.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "lb_conn.h"
+#include "log.h"
 #include "net.h"
 #include "relay.h"
 #include "worker.h"
@@ -50,7 +51,7 @@ static void accept_all(int ep, int lfd, struct lb_worker *w)
             if (errno == EINTR || errno == ECONNABORTED)
                 continue;               /* skip this one */
             if (errno != EAGAIN && errno != EWOULDBLOCK)
-                perror("accept4");      /* EMFILE etc: log, keep serving */
+                lb_log(LB_LOG_ERROR, "accept4: %s", strerror(errno));   /* EMFILE etc: keep serving */
             return;
         }
         if (w != NULL) {
@@ -64,7 +65,7 @@ static void accept_all(int ep, int lfd, struct lb_worker *w)
         }
         struct epoll_event ev = { .events = lb_conn_events(c), .data.ptr = c };
         if (epoll_ctl(ep, EPOLL_CTL_ADD, cfd, &ev) == -1) {
-            perror("epoll_ctl ADD");
+            lb_log(LB_LOG_ERROR, "epoll_ctl ADD: %s", strerror(errno));
             lb_conn_free(c);
         }
     }
@@ -85,7 +86,7 @@ static void handle_conn(int ep, struct lb_conn *c)
     if ((uint32_t)want != before) {
         struct epoll_event ev = { .events = (uint32_t)want, .data.ptr = c };
         if (epoll_ctl(ep, EPOLL_CTL_MOD, lb_conn_fd(c), &ev) == -1) {
-            perror("epoll_ctl MOD");
+            lb_log(LB_LOG_ERROR, "epoll_ctl MOD: %s", strerror(errno));
             close_conn(ep, c);
         }
     }
@@ -110,8 +111,7 @@ static int on_signal(int ep, int lfd, struct lb_worker *w)
     if (start) {
         epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL);
         close(lfd);
-        fprintf(stderr, "lb_worker[%d]: draining %d connections\n",
-                w->idx, lb_relay_live());
+        lb_log(LB_LOG_INFO, "draining %d connections", lb_relay_live());
     }
     return start;
 }
@@ -168,8 +168,7 @@ int lb_loop_run(int lfd, struct lb_worker *w)
         lb_relay_reap();
     }
     if (lb_relay_live() > 0)
-        fprintf(stderr, "lb_worker[%d]: drain deadline, closing %d connections\n",
-                w->idx, lb_relay_live());
+        lb_log(LB_LOG_WARN, "drain deadline, closing %d connections", lb_relay_live());
     lb_relay_close_all();
     lb_relay_reap();
     close(ep);

@@ -16,6 +16,7 @@
 
 static struct lb_shm shm;
 static struct lb_supervisor sup;
+static struct lb_stats stats;
 static struct lb_admin adm;
 static int ep;
 static char dir[] = "/tmp/lb_test_admin.XXXXXX";
@@ -185,13 +186,18 @@ static void test_show(void)
                   "name=web2 addr=127.0.0.1:9002 state=UP health=UP weight=1 active=0\n"
                   "name=web4 addr=127.0.0.1:9004 state=UP health=UP weight=1 active=0\n"
                   "OK\n") == 0);
-    assert(starts(ask("show stats\n"),
-                  "name=web1 state=UP active=3 total=10 fails=0 bytes_in=5000000000 bytes_out=0\n"));
-
     sup.n = 2;
     sup.slots[0] = (struct lb_worker_slot){ .pid = 123, .state = LB_SLOT_RUNNING,
                                             .started_ms = lb_now_ms() - 7500, .restarts = 1 };
     sup.slots[1] = (struct lb_worker_slot){ .state = LB_SLOT_WAITING };
+    lb_stats_init(&stats, &shm, lb_now_ms() - 12300);
+    stats.slot[0].cps = 9.96;
+    stats.slot[0].in_bps = 1048576.4;
+    assert(starts(ask("show stats\n"),
+                  "uptime_s=12 generation=0 workers=2 running=1\n"
+                  "name=web1 state=UP active=3 total=10 cps=10.0 fails=0"
+                  " bytes_in=5000000000 bytes_out=0 in_Bps=1048576 out_Bps=0\n"
+                  "name=web2 state=UP "));
     assert(strcmp(ask("show workers\n"),
                   "worker=0 pid=123 state=RUNNING uptime_s=7 restarts=1 active=0 total=0\n"
                   "worker=1 pid=0 state=WAITING uptime_s=0 restarts=0 active=0 total=0\n"
@@ -261,7 +267,7 @@ static void test_framing(void)
     assert(starts(ask("show all\n"), "ERR unknown command"));
     assert(strcmp(ask("disable\n"), "ERR usage: disable <name>\n") == 0);
     assert(strcmp(ask("show stats web1 now please\n"), "ERR usage: show stats\n") == 0);
-    assert(starts(ask("  show \t stats \r\n"), "name=web1"));
+    assert(starts(ask("  show \t stats \r\n"), "uptime_s="));
 
     char mare[2000];
     memset(mare, 'x', sizeof mare);
@@ -287,7 +293,7 @@ static void test_limits(void)
     assert(starts(finish(dial()), "ERR busy"));
     close(fds[0]);
     pump(50);
-    assert(starts(ask("show stats\n"), "name=web1"));
+    assert(starts(ask("show stats\n"), "uptime_s="));
 
     long left = lb_admin_next_timeout_ms(&adm);
     assert(left > 0 && left <= LB_ADMIN_TIMEOUT_MS);
@@ -312,6 +318,9 @@ static void test_slow_reader(void)
         atomic_store(&shm.backends[i].passive_failures, UINT64_MAX);
         atomic_store(&shm.backends[i].bytes_in, UINT64_MAX);
         atomic_store(&shm.backends[i].bytes_out, UINT64_MAX);
+        atomic_store(&shm.backends[i].active_conns, UINT32_MAX);
+        atomic_store(&shm.backends[i].admin_state, LB_ADMIN_DISABLED);
+        stats.slot[i].cps = stats.slot[i].in_bps = stats.slot[i].out_bps = 1.8e19;
     }
     int fd = dial();
     pump(50);
@@ -333,7 +342,7 @@ static void test_slow_reader(void)
     for (const char *p = r; (p = strchr(p, '\n')) != NULL; p++) {
         lines++;
     }
-    assert(lines == LB_MAX_BACKENDS + 1);
+    assert(lines == LB_MAX_BACKENDS + 2);
     assert(strcmp(r + strlen(r) - 4, "\nOK\n") == 0);
 }
 
@@ -353,7 +362,7 @@ int main(void)
 
     ep = epoll_create1(EPOLL_CLOEXEC);
     assert(ep != -1);
-    struct lb_admin_ctx ctx = { .shm = &shm, .sup = &sup, .reload = fake_reload, .reload_arg = &reload_calls };
+    struct lb_admin_ctx ctx = { .shm = &shm, .sup = &sup, .stats = &stats, .reload = fake_reload, .reload_arg = &reload_calls };
     assert(lb_admin_open(&adm, path) == 0);
     assert(lb_admin_start(&adm, ep, &ctx) == 0);
 

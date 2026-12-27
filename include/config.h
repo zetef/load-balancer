@@ -5,8 +5,10 @@
   #include <netinet/in.h>
   #include <stddef.h>
   #include "lb_shm.h"
+  #include "log.h"
   #define LB_ADMIN_PATH_LEN 108
   #define LB_ADMIN_SOCKET_DEFAULT "/tmp/lb.sock"
+  #define LB_LOG_PATH_LEN 256
   #define LB_CONFIG_ERR_LEN 256
 
 
@@ -33,6 +35,8 @@
     long connect_timeout_ms;
     long idle_timeout_ms;
     char admin_socket[LB_ADMIN_PATH_LEN];
+    enum lb_log_level log_level;
+    char log_file[LB_LOG_PATH_LEN];      /* "" = stderr */
 };
 
 /* 0 = ok, *out suprascris; -1 = eroare, *out NEATINS, err = "file:line: message" */
@@ -53,4 +57,6 @@ int parse_ip_port(const char *s, struct sockaddr_in *out);
    *   timeout       connect <ms>                              no        500            > 0
    *   timeout       idle <ms>                                 no        30000          > 0
    *   admin_socket  <path>                                    no        /tmp/lb.sock   < 108 bytes with '\0'
+   *   log_level     error | warn | info | debug              no        info           -
+   *   log_file      <path>                                    no        stderr         < 256 bytes with '\0'
 */

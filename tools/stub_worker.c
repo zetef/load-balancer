@@ -1,7 +1,7 @@
 /* Stub worker (C2, C3): se ataseaza la regiune si o afiseaza.
  *   stub_worker [--worker <i> --listen <ip:port> --shm <nume> --connect-timeout <ms> --idle-timeout <ms>]
  *               [--bump <slot>] [--lock-and-die] [--crash-after <s>] [--exit-after <s> <cod>] [--ignore-term]
- *               [--drain-ms <ms>] [--set-state <slot> disabled|drain|up]
+ *               [--drain-ms <ms>] [--set-state <slot> disabled|drain|up] [--bump-rate <slot>] [--log-level <nivel>]
  * Test de versiune: compileaza cu -DSTUB_EXPECT_VERSION=2 (comanda e in documentul C1-C2). */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "shm.h"
 
 #ifndef STUB_EXPECT_VERSION
@@ -39,7 +40,8 @@ static void usage(const char *prog)
                     "       [--connect-timeout <ms>] [--idle-timeout <ms>]\n"
                     "       [--bump <slot>] [--lock-and-die]\n"
                     "       [--crash-after <s>] [--exit-after <s> <code>] [--ignore-term]\n"
-                    "       [--drain-ms <ms>] [--set-state <slot> disabled|drain|up]\n", prog);
+                    "       [--drain-ms <ms>] [--set-state <slot> disabled|drain|up]\n"
+                    "       [--bump-rate <slot>] [--log-level error|warn|info|debug]\n", prog);
     exit(2);
 }
 
@@ -67,6 +69,20 @@ static long long now_ms(void)
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* C7: 10 conexiuni si 1 MB pe secunda, din cat timp a trecut, nu din numarul de treziri */
+#define RATE_CONNS 10
+#define RATE_BYTES 1048576
+static void bump_rate(struct lb_backend *b, long long elapsed_ms)
+{
+    static uint64_t conns, bytes;
+    uint64_t c = (uint64_t)elapsed_ms * RATE_CONNS / 1000;
+    uint64_t n = (uint64_t)elapsed_ms * RATE_BYTES / 1000;
+    atomic_fetch_add_explicit(&b->total_conns, c - conns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->bytes_in, n - bytes, memory_order_relaxed);
+    conns = c;
+    bytes = n;
 }
 
 /* raise in loc de *(int *)0 = 0, care e UB */
@@ -184,6 +200,8 @@ int main(int argc, char **argv)
 {
     const char *name = LB_SHM_NAME;
     long bump_slot = -1;
+    long rate_slot = -1;
+    enum lb_log_level level = LB_LOG_INFO;
     int lock_and_die = 0;
     long worker = -1;           /* -1 = pornit de mana */
     long crash_after = -1;
@@ -198,6 +216,13 @@ int main(int argc, char **argv)
             name = argv[++i];
         } else if (strcmp(argv[i], "--bump") == 0 && i + 1 < argc) {
             bump_slot = arg_long(argv[0], "--bump", argv[++i], 0, LB_MAX_BACKENDS - 1);
+        } else if (strcmp(argv[i], "--bump-rate") == 0 && i + 1 < argc) {
+            rate_slot = arg_long(argv[0], "--bump-rate", argv[++i], 0, LB_MAX_BACKENDS - 1);
+        } else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) {
+            if (lb_log_parse_level(argv[++i], &level) == -1) {
+                fprintf(stderr, "stub: --log-level needs error, warn, info or debug\n");
+                usage(argv[0]);
+            }
         } else if (strcmp(argv[i], "--lock-and-die") == 0) {
             lock_and_die = 1;
         } else if (strcmp(argv[i], "--worker") == 0 && i + 1 < argc) {
@@ -227,6 +252,7 @@ int main(int argc, char **argv)
         }
     }
 
+    lb_log_init(level, "stub");
     printf("stub: pid %d ppid %d argv:", (int)getpid(), (int)getppid());
     for (int i = 0; i < argc; i++) {
         printf(" %s", argv[i]);
@@ -330,7 +356,12 @@ int main(int argc, char **argv)
 
     int draining = 0;
     long long drain_end = 0;
+    long long loop_start = now_ms();
+    long long next_print = loop_start;
     for (;;) {
+        if (rate_slot >= 0) {
+            bump_rate(&shm->backends[rate_slot], now_ms() - loop_start);
+        }
         if (draining && now_ms() >= drain_end) {
             break;
         }
@@ -353,14 +384,15 @@ int main(int argc, char **argv)
         if (states_changed(shm, &lc, last_states)) {
             changed = 1;
         }
-        if (worker < 0 || changed) {
+        if (changed || (worker < 0 && now_ms() >= next_print)) {
+            next_print = now_ms() + 1000;
             if (worker >= 0) {
                 printf("stub[%ld]: ", worker);
             }
             print_table(shm, &lc);
         }
 
-        long long wait = 1000;
+        long long wait = rate_slot >= 0 ? 100 : 1000;
         if (draining && drain_end - now_ms() < wait) {
             wait = drain_end - now_ms();
             if (wait < 0) {

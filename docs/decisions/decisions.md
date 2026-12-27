@@ -88,3 +88,15 @@ Picked:
 - Access: mode 0600 (umask around bind, before any thread exists) plus a SO_PEERCRED check, only the master's uid or root. For a shared machine put admin_socket in a private directory (0700), not in /tmp.
 - disable, drain and enable write only admin_state (decision 5), so enable shows the real health.
 - The admin state survives a reload if the backend keeps its name. A backend removed and added again starts ENABLED.
+
+## 18. Logging
+Every process writes its log lines through lb_log (src/common/log.c).
+Picked:
+- One event = one line = one write(2) on fd 2: `<UTC time>Z <LEVEL> <role>[<pid>] <message>`. At most 1024 bytes, longer lines are cut and end in "...".
+- Default is stderr. With log_file the master opens the file with O_APPEND and puts it on fd 2 with dup2, so the workers inherit it and need no option for it.
+- The worker gets one more argument, after the ones from decision 14: `--log-level error|warn|info|debug`. It is optional, the default is info.
+- log_level and log_file need a restart, like the fields from decision 15.
+- ERROR = needs a human (worker died, reload rejected), WARN = handled (backend DOWN), INFO = state changes, DEBUG = per check and per connection. A failed connect in the worker is DEBUG, because there can be thousands per second; the fails counter and the DOWN line show it at INFO.
+- log_file is opened after the admin socket, so a second master shows its error in the terminal and not in the log of the first one.
+- Rotation: only copytruncate, nobody reopens the file.
+- stdout is used only by lb --check.

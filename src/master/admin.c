@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "admin.h"
+#include "log.h"
 
 static_assert(LB_ADMIN_PATH_LEN == sizeof(((struct sockaddr_un *)0)->sun_path),
               "admin path must fit sun_path");
@@ -24,17 +25,17 @@ static int clear_stale_path(const struct sockaddr_un *sa)
         if (errno == ENOENT) {
             return 0;
         }
-        fprintf(stderr, "lb: admin socket %s: %s\n", path, strerror(errno));
+        lb_log(LB_LOG_ERROR, "admin socket %s: %s", path, strerror(errno));
         return -1;
     }
     if (!S_ISSOCK(st.st_mode)) {
-        fprintf(stderr, "lb: admin socket %s: exists and is not a socket, not touching it\n", path);
+        lb_log(LB_LOG_ERROR, "admin socket %s: exists and is not a socket, not touching it", path);
         return -1;
     }
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd == -1) {
-        fprintf(stderr, "lb: admin socket: %s\n", strerror(errno));
+        lb_log(LB_LOG_ERROR, "admin socket: %s", strerror(errno));
         return -1;
     }
     int rc = connect(fd, (const struct sockaddr *)sa, sizeof *sa);
@@ -43,16 +44,16 @@ static int clear_stale_path(const struct sockaddr_un *sa)
 
     /* EAGAIN = backlog plin, deci cineva asculta */
     if (rc == 0 || e == EAGAIN) {
-        fprintf(stderr, "lb: admin socket in use: another master listens on %s\n", path);
+        lb_log(LB_LOG_ERROR, "admin socket in use: another master listens on %s", path);
         return -1;
     }
     if (e != ECONNREFUSED) {
-        fprintf(stderr, "lb: admin socket %s: %s\n", path, strerror(e));
+        lb_log(LB_LOG_ERROR, "admin socket %s: %s", path, strerror(e));
         return -1;
     }
-    fprintf(stderr, "lb: stale admin socket %s (previous master did not exit cleanly), removing it\n", path);
+    lb_log(LB_LOG_WARN, "stale admin socket %s (previous master did not exit cleanly), removing it", path);
     if (unlink(path) == -1 && errno != ENOENT) {
-        fprintf(stderr, "lb: unlink %s: %s\n", path, strerror(errno));
+        lb_log(LB_LOG_ERROR, "unlink %s: %s", path, strerror(errno));
         return -1;
     }
     return 0;
@@ -70,7 +71,7 @@ int lb_admin_open(struct lb_admin *a, const char *path)
 
     size_t len = strlen(path);
     if (len == 0 || len >= sizeof a->path) {
-        fprintf(stderr, "lb: admin socket path must have 1..%zu characters\n", sizeof a->path - 1);
+        lb_log(LB_LOG_ERROR, "admin socket path must have 1..%zu characters", sizeof a->path - 1);
         return -1;
     }
     memcpy(a->path, path, len + 1);
@@ -86,7 +87,7 @@ int lb_admin_open(struct lb_admin *a, const char *path)
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd == -1) {
-        fprintf(stderr, "lb: admin socket: %s\n", strerror(errno));
+        lb_log(LB_LOG_ERROR, "admin socket: %s", strerror(errno));
         return -1;
     }
     /* 0600 din prima clipa; chmod dupa bind ar lasa o fereastra */
@@ -95,14 +96,14 @@ int lb_admin_open(struct lb_admin *a, const char *path)
     int e = errno;
     umask(old);
     if (rc == -1) {
-        fprintf(stderr, "lb: admin socket: bind %s: %s\n", path, strerror(e));
+        lb_log(LB_LOG_ERROR, "admin socket: bind %s: %s", path, strerror(e));
         close(fd);
         return -1;
     }
 
     struct stat st;
     if (listen(fd, LB_ADMIN_MAX_CLIENTS) == -1 || lstat(path, &st) == -1) {
-        fprintf(stderr, "lb: admin socket %s: %s\n", path, strerror(errno));
+        lb_log(LB_LOG_ERROR, "admin socket %s: %s", path, strerror(errno));
         unlink(path);
         close(fd);
         return -1;
@@ -197,21 +198,29 @@ static void show_backends(struct lb_admin *a, struct lb_admin_client *c, const c
     out(c, "OK\n");
 }
 
+/* contoarele sunt citite acum, ratele sunt cele de la ultimul tick */
 static void show_stats(struct lb_admin *a, struct lb_admin_client *c, const char *arg)
 {
     (void)arg;
+    out(c, "uptime_s=%lld generation=%llu workers=%d running=%d\n",
+        (long long)(lb_now_ms() - a->ctx.stats->start_ms) / 1000,
+        (unsigned long long)atomic_load_explicit(&a->ctx.shm->generation, memory_order_relaxed),
+        a->ctx.sup->n, supervisor_running(a->ctx.sup));
     for (int i = 0; i < LB_MAX_BACKENDS; i++) {
         const struct lb_backend *b = &a->ctx.shm->backends[i];
         if (!b->in_use) {
             continue;
         }
-        out(c, "name=%s state=%s active=%u total=%llu fails=%llu bytes_in=%llu bytes_out=%llu\n",
+        const struct lb_stats_slot *s = &a->ctx.stats->slot[i];
+        out(c, "name=%s state=%s active=%u total=%llu cps=%.1f fails=%llu"
+               " bytes_in=%llu bytes_out=%llu in_Bps=%.0f out_Bps=%.0f\n",
             b->name, state_name(b),
             atomic_load_explicit(&b->active_conns, memory_order_relaxed),
-            (unsigned long long)atomic_load_explicit(&b->total_conns, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&b->total_conns, memory_order_relaxed), s->cps,
             (unsigned long long)atomic_load_explicit(&b->passive_failures, memory_order_relaxed),
             (unsigned long long)atomic_load_explicit(&b->bytes_in, memory_order_relaxed),
-            (unsigned long long)atomic_load_explicit(&b->bytes_out, memory_order_relaxed));
+            (unsigned long long)atomic_load_explicit(&b->bytes_out, memory_order_relaxed),
+            s->in_bps, s->out_bps);
     }
     out(c, "OK\n");
 }
@@ -253,8 +262,8 @@ static void set_admin_state(struct lb_admin *a, struct lb_admin_client *c, const
         }
         const char *before = state_name(b);
         atomic_store_explicit(&b->admin_state, state, memory_order_relaxed);
-        fprintf(stderr, "lb: admin: [%d] %s %s -> %s (uid %u, pid %d)\n",
-                i, name, before, state_name(b), (unsigned)c->uid, (int)c->pid);
+        lb_log(LB_LOG_INFO, "admin: [%d] %s %s -> %s (uid %u, pid %d)",
+               i, name, before, state_name(b), (unsigned)c->uid, (int)c->pid);
         out(c, "OK name=%s state=%s health=%s\n", name, state_name(b), health_name(b));
         return;
     }
@@ -280,7 +289,7 @@ static void cmd_reload(struct lb_admin *a, struct lb_admin_client *c, const char
 {
     (void)arg;
     char err[LB_CONFIG_ERR_LEN] = "";
-    fprintf(stderr, "lb: admin: reload requested (uid %u, pid %d)\n", (unsigned)c->uid, (int)c->pid);
+    lb_log(LB_LOG_INFO, "admin: reload requested (uid %u, pid %d)", (unsigned)c->uid, (int)c->pid);
     if (a->ctx.reload(a->ctx.reload_arg, err, sizeof err) != 0) {
         fail(c, "%s", err);
         return;
@@ -418,7 +427,7 @@ static void accept_clients(struct lb_admin *a)
                 continue;
             }
             if (errno != EAGAIN) {
-                fprintf(stderr, "lb: admin: accept: %s\n", strerror(errno));
+                lb_log(LB_LOG_ERROR, "admin: accept: %s", strerror(errno));
             }
             return;
         }
@@ -426,12 +435,12 @@ static void accept_clients(struct lb_admin *a)
         struct ucred cred;
         socklen_t len = sizeof cred;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == -1) {
-            fprintf(stderr, "lb: admin: SO_PEERCRED: %s\n", strerror(errno));
+            lb_log(LB_LOG_ERROR, "admin: SO_PEERCRED: %s", strerror(errno));
             close(fd);
             continue;
         }
         if (cred.uid != 0 && cred.uid != geteuid()) {
-            fprintf(stderr, "lb: admin: uid %u (pid %d) refused\n", (unsigned)cred.uid, (int)cred.pid);
+            lb_log(LB_LOG_WARN, "admin: uid %u (pid %d) refused", (unsigned)cred.uid, (int)cred.pid);
             refuse(fd, "ERR permission denied\n");
             continue;
         }
@@ -443,7 +452,7 @@ static void accept_clients(struct lb_admin *a)
         }
         struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
         if (epoll_ctl(a->ep, EPOLL_CTL_ADD, fd, &ev) == -1) {
-            fprintf(stderr, "lb: admin: epoll_ctl: %s\n", strerror(errno));
+            lb_log(LB_LOG_ERROR, "admin: epoll_ctl: %s", strerror(errno));
             close(fd);
             continue;
         }
@@ -526,7 +535,7 @@ void lb_admin_close(struct lb_admin *a)
     struct stat st;
     if (lstat(a->path, &st) == 0 && st.st_dev == a->dev && st.st_ino == a->ino &&
         unlink(a->path) == -1) {
-        fprintf(stderr, "lb: unlink %s: %s\n", a->path, strerror(errno));
+        lb_log(LB_LOG_ERROR, "unlink %s: %s", a->path, strerror(errno));
     }
     close(a->lfd);
     a->lfd = -1;

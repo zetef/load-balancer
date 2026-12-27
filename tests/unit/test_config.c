@@ -31,6 +31,10 @@ static const struct bad_case bad_cases[] = {
     { "bad_health_args.conf",       4,  "health needs 4 arguments: <interval_ms> <timeout_ms> <rise> <fall>, got 3" },
     { "bad_health_timeout.conf",    4,  "health timeout_ms (500) must be less than interval_ms (500)" },
     { "bad_timeout_kind.conf",      4,  "timeout must be 'connect' or 'idle', got 'read'" },
+    { "bad_log_level.conf",         3,  "log_level must be error, warn, info or debug, got 'verbose'" },
+    { "bad_log_level_args.conf",    3,  "log_level needs 1 argument, got 2" },
+    { "bad_log_file_args.conf",     3,  "log_file needs 1 argument, got 0" },
+    { "bad_log_file_long.conf",     3,  "log_file path too long (max 255 characters)" },
     { "bad_too_many_words.conf",    3,  "too many words on line" },
     /* erorile din validate() au linia = ultima linie */
     { "bad_missing_listen.conf",    2,  "missing required directive 'listen'" },
@@ -92,6 +96,7 @@ int main(void)
     assert(cfg.hc_rise == 2 && cfg.hc_fall == 3);
     assert(cfg.connect_timeout_ms == 500 && cfg.idle_timeout_ms == 30000);
     assert(strcmp(cfg.admin_socket, "/tmp/lb.sock") == 0);
+    assert(cfg.log_level == LB_LOG_WARN && strcmp(cfg.log_file, "/tmp/lb.log") == 0);
     printf("ok   good.conf\n");
 
     /* exact limita trebuie acceptata */
@@ -102,6 +107,7 @@ int main(void)
     }
     assert(cfg64.n_backends == LB_MAX_BACKENDS);
     assert(strcmp(cfg64.backends[63].name, "b64") == 0);
+    assert(cfg64.log_level == LB_LOG_INFO && cfg64.log_file[0] == '\0');
     printf("ok   good_64_backends.conf (%d backends)\n", cfg64.n_backends);
 
     for (size_t i = 0; i < sizeof bad_cases / sizeof bad_cases[0]; i++) {
