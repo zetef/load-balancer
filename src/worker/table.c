@@ -2,12 +2,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "shm.h"
 
 struct lb_shm *lb_table_attach(const char *name)
@@ -15,18 +15,18 @@ struct lb_shm *lb_table_attach(const char *name)
     /* no O_CREAT: only the master creates the region */
     int fd = shm_open(name, O_RDWR, 0);
     if (fd == -1) {
-        fprintf(stderr, "lb_worker: shm_open %s: %s\n", name, strerror(errno));
+        lb_log(LB_LOG_ERROR, "shm_open %s: %s", name, strerror(errno));
         return NULL;
     }
     struct stat st;
     if (fstat(fd, &st) == -1) {
-        fprintf(stderr, "lb_worker: fstat: %s\n", strerror(errno));
+        lb_log(LB_LOG_ERROR, "fstat: %s", strerror(errno));
         close(fd);
         return NULL;
     }
     if ((size_t)st.st_size < lb_shm_size()) {
-        fprintf(stderr, "lb_worker: shm is %lld bytes, expected %zu\n",
-                (long long)st.st_size, lb_shm_size());
+        lb_log(LB_LOG_ERROR, "shm is %lld bytes, expected %zu",
+               (long long)st.st_size, lb_shm_size());
         close(fd);
         return NULL;
     }
@@ -34,13 +34,13 @@ struct lb_shm *lb_table_attach(const char *name)
     int saved = errno;
     close(fd);
     if (p == MAP_FAILED) {
-        fprintf(stderr, "lb_worker: mmap: %s\n", strerror(saved));
+        lb_log(LB_LOG_ERROR, "mmap: %s", strerror(saved));
         return NULL;
     }
     struct lb_shm *shm = p;
     if (shm->version != LB_SHM_VERSION) {
-        fprintf(stderr, "lb_worker: shm version %u, expected %d\n",
-                shm->version, LB_SHM_VERSION);
+        lb_log(LB_LOG_ERROR, "shm version %u, expected %d",
+               shm->version, LB_SHM_VERSION);
         munmap(p, lb_shm_size());
         return NULL;
     }

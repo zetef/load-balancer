@@ -1,6 +1,6 @@
 #include "worker.h"
 
-#include <stdio.h>
+#include "log.h"
 
 int lb_worker_refresh(struct lb_worker *w)
 {
@@ -17,7 +17,7 @@ int lb_worker_refresh(struct lb_worker *w)
         w->ops->destroy(w->sched);
     w->ops = ops;
     w->sched = st;
-    fprintf(stderr, "lb_worker[%d]: generation %llu, scheduler %s\n", w->idx,
-            (unsigned long long)w->table.generation, ops->name);
+    lb_log(LB_LOG_INFO, "generation %llu, scheduler %s",
+           (unsigned long long)w->table.generation, ops->name);
     return 0;
 }

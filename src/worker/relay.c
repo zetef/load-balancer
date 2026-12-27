@@ -8,7 +8,6 @@
 #include "relay.h"
 
 #include <errno.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
@@ -16,6 +15,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "net.h"
 #include "worker.h"
 
@@ -279,8 +279,8 @@ static int choose_backend(struct lb_worker *w, const struct sockaddr_in *client,
             *bidx = i;
             return fd;
         }
-        fprintf(stderr, "lb_worker[%d]: connect %s: %s\n", w->idx,
-                w->table.name[i], strerror(errno));
+        /* per connection, so DEBUG; the DOWN transition is logged by the health checker */
+        lb_log(LB_LOG_DEBUG, "connect %s: %s", w->table.name[i], strerror(errno));
         atomic_fetch_add_explicit(&w->table.shm->backends[i].passive_failures,
                                   1, memory_order_relaxed);
         exclude |= (uint64_t)1 << i;
@@ -322,7 +322,7 @@ struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
     n_live++;
 
     if (add(&p->client) == -1 || add(&p->backend) == -1) {
-        perror("epoll_ctl ADD");
+        lb_log(LB_LOG_ERROR, "epoll_ctl ADD: %s", strerror(errno));
         pair_close(p);
         return NULL;
     }
