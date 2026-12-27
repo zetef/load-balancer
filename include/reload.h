@@ -27,7 +27,7 @@ int lb_reload_plan(const struct lb_shm *shm, const struct lb_config *nw,
 
 int lb_reload_apply(struct lb_shm *shm, const struct lb_reload_plan *plan);
 
-/* 0 = aplicat, 1 = respins (nimic schimbat), -1 = fatal */
-int lb_reload(const char *path, struct lb_config *cur, struct lb_shm *shm);
+/* 0 = aplicat, 1 = respins (nimic schimbat, motivul in err), -1 = fatal */
+int lb_reload(const char *path, struct lb_config *cur, struct lb_shm *shm, char *err, size_t errlen);
 
 #endif

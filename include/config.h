@@ -6,6 +6,7 @@
   #include <stddef.h>
   #include "lb_shm.h"
   #define LB_ADMIN_PATH_LEN 108
+  #define LB_ADMIN_SOCKET_DEFAULT "/tmp/lb.sock"
   #define LB_CONFIG_ERR_LEN 256
 
 

@@ -197,20 +197,19 @@ static void log_plan(const struct lb_shm *shm, const struct lb_reload_plan *p)
     }
 }
 
-int lb_reload(const char *path, struct lb_config *cur, struct lb_shm *shm)
+int lb_reload(const char *path, struct lb_config *cur, struct lb_shm *shm, char *err, size_t errlen)
 {
     unsigned long long gen = atomic_load_explicit(&shm->generation, memory_order_relaxed);
     struct lb_config nw;
-    char err[LB_CONFIG_ERR_LEN];
 
-    if (lb_config_load(path, &nw, err, sizeof err) == -1) {
+    if (lb_config_load(path, &nw, err, errlen) == -1) {
         fprintf(stderr, "lb: reload rejected: %s (generation stays %llu)\n", err, gen);
         return 1;
     }
     keep_restart_fields(cur, &nw);
 
     struct lb_reload_plan plan;
-    if (lb_reload_plan(shm, &nw, &plan, err, sizeof err) == -1) {
+    if (lb_reload_plan(shm, &nw, &plan, err, errlen) == -1) {
         fprintf(stderr, "lb: reload rejected: %s (generation stays %llu)\n", err, gen);
         return 1;
     }
