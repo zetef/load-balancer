@@ -1,0 +1,32 @@
+# C8: lab-ul testelor. Imaginea o construieste run.sh din lab/Dockerfile, iar fata de lab/:
+# - alt proiect si alta retea, deci nu atinge un lab pornit de mana;
+# - containerele web* doar dorm, testul porneste si omoara procesul backend in ele;
+# - lb nu are init: masterul e PID 1.
+x-idle: &idle
+  image: lb-lab-test:${LBTEST_ID}
+  init: true
+  command: ["sleep", "infinity"]
+  stop_grace_period: 1s
+
+services:
+  lb:
+    image: lb-lab-test:${LBTEST_ID}
+    stop_grace_period: 40s
+    volumes:
+      - ${LBTEST_CONF:?run it through run.sh}:/etc/lb:ro
+    networks: { net: { ipv4_address: "${LBTEST_NET}.10" } }
+
+  web1: { <<: *idle, networks: { net: { ipv4_address: "${LBTEST_NET}.11" } } }
+  web2: { <<: *idle, networks: { net: { ipv4_address: "${LBTEST_NET}.12" } } }
+  web3: { <<: *idle, networks: { net: { ipv4_address: "${LBTEST_NET}.13" } } }
+  web4: { <<: *idle, networks: { net: { ipv4_address: "${LBTEST_NET}.14" } } }
+
+  client1: { <<: *idle, networks: { net: { ipv4_address: "${LBTEST_NET}.21" } } }
+  client2: { <<: *idle, networks: { net: { ipv4_address: "${LBTEST_NET}.22" } } }
+  client3: { <<: *idle, networks: { net: { ipv4_address: "${LBTEST_NET}.23" } } }
+
+networks:
+  net:
+    ipam:
+      config:
+        - subnet: "${LBTEST_NET}.0/24"
