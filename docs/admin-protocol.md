@@ -1,4 +1,4 @@
-# Admin protocol (C6)
+# Admin protocol (C6, C7)
 
 The master listens on an `AF_UNIX` `SOCK_STREAM` socket at the path from `admin_socket` (default `/tmp/lb.sock`). `lbctl` is the normal client; `socat` works too:
 
@@ -25,7 +25,7 @@ Zero or more data lines, then exactly one status line, then the master closes.
 | Command | Answer |
 |---|---|
 | `show backends` | one line per backend in the current config: `name addr state health weight active` |
-| `show stats` | one line per backend: `name state active total fails bytes_in bytes_out` |
+| `show stats` | first one line for the LB: `uptime_s generation workers running`, then one line per backend: `name state active total cps fails bytes_in bytes_out in_Bps out_Bps` |
 | `show workers` | one line per slot: `worker pid state uptime_s restarts active total` |
 | `disable <name>` | `admin_state = DISABLED`, `OK name= state= health=` |
 | `drain <name>` | `admin_state = DRAIN`, same answer |
@@ -35,6 +35,8 @@ Zero or more data lines, then exactly one status line, then the master closes.
 - `state` is what the operator cares about: `DISABLED` or `DRAIN` if set, otherwise the health (`UP` or `DOWN`). `health` is always the health checker's result (decision 5).
 - Worker `state`: `RUNNING`, `WAITING` (restart scheduled), `GAVE_UP` (crash loop), `STOPPED`.
 - `active` is the current value, `total`, `fails`, `bytes_in`, `bytes_out` only grow. `bytes_out` = sent to the backend, `bytes_in` = received from it. The values are read one by one, not as one snapshot.
+- `cps` (new connections per second), `in_Bps` and `out_Bps` (bytes per second) are computed by the master once per second from the difference of the counters and the time that really passed (`CLOCK_MONOTONIC`). Every client sees the same rates. A new backend starts at 0, also in a reused slot.
+- `workers` is the number of slots from the config, `running` is how many run now.
 - `disable` and `drain` both stop new connections. `disable` should also cut the open ones (`lb_shm.h`), but the worker does not do that yet: today they finish, as for `drain`.
 - `reload` ignores the fields that need a restart (decision 15); the warnings are only in the master log.
 
