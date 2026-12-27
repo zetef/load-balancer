@@ -96,7 +96,7 @@ static void config_defaults(struct lb_config *c)
     c->connect_timeout_ms = 500;
     c->idle_timeout_ms    = 30000;
 
-    snprintf(c->admin_socket, sizeof c->admin_socket, "%s", "/tmp/lb.sock"); //strncpy
+    snprintf(c->admin_socket, sizeof c->admin_socket, "%s", LB_ADMIN_SOCKET_DEFAULT); //strncpy
 }
 
 /* Imparte linia in token-uri si returneaza numarul lor. */

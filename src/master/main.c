@@ -3,7 +3,8 @@
  *              [--dummy-thread before|after] [--hc-verbose] [config]
  * SIGINT/SIGTERM = stop, SIGHUP = reload the config, SIGCHLD = reap and respawn.
  * Signals are blocked first and read through a signalfd in an epoll loop (C4).
- * Health checks (C5): a timerfd in the same loop produces jobs for the K pool threads. */
+ * Health checks (C5): a timerfd in the same loop produces jobs for the K pool threads.
+ * Admin socket (C6): lbctl clients are served from the same loop, never blocking it. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 
+#include "admin.h"
 #include "config.h"
 #include "health.h"
 #include "reload.h"
@@ -38,6 +40,7 @@ struct master {
     int                   hfd;
     long                  stop_ms;
     int                   stopping;
+    int                   fatal;
     int64_t               stop_start_ms;
 };
 
@@ -91,6 +94,33 @@ static int arm_hc_timer(int hfd, long interval_ms)
     its.it_value.tv_nsec = (interval_ms % 1000) * 1000000L;
     its.it_interval = its.it_value;
     return timerfd_settime(hfd, 0, &its, NULL);
+}
+
+/* SIGHUP si lbctl reload; 0 = aplicat, 1 = respins, -1 = fatal */
+static int do_reload(void *arg, char *err, size_t errlen)
+{
+    struct master *m = arg;
+    if (m->stopping) {
+        snprintf(err, errlen, "master is stopping");
+        return 1;
+    }
+    /* table_mutex: un rezultat de check nu se scrie in mijlocul reload-ului */
+    lb_hc_lock(m->hc);
+    int rc = lb_reload(m->path, m->cfg, m->shm, err, errlen);
+    int saved = errno;
+    int rearm = rc == 0 && lb_hc_sync(m->hc, m->cfg);
+    lb_hc_unlock(m->hc);
+    if (rc == -1) {
+        snprintf(err, errlen, "cannot update shm: %s", strerror(saved));
+    } else if (rearm && arm_hc_timer(m->hfd, m->cfg->hc_interval_ms) == -1) {
+        snprintf(err, errlen, "timerfd_settime: %s", strerror(errno));
+        rc = -1;
+    }
+    if (rc == -1) {
+        fprintf(stderr, "lb: fatal: %s\n", err);
+        m->fatal = 1;
+    }
+    return rc;
 }
 
 static int start_stop(struct master *m, int sig, uint32_t from)
@@ -148,18 +178,8 @@ static int handle_signals(int sfd, struct master *m)
             }
             fprintf(stderr, "lb: SIGHUP from pid %u, reloading %s\n", si.ssi_pid, m->path);
             {
-                /* table_mutex: un rezultat de check nu se scrie in mijlocul reload-ului */
-                lb_hc_lock(m->hc);
-                int rc = lb_reload(m->path, m->cfg, m->shm);
-                int saved = errno;
-                int rearm = rc == 0 && lb_hc_sync(m->hc, m->cfg);
-                lb_hc_unlock(m->hc);
-                if (rc == -1) {
-                    fprintf(stderr, "lb: fatal: cannot update shm: %s\n", strerror(saved));
-                    return LOOP_FATAL;
-                }
-                if (rearm && arm_hc_timer(m->hfd, m->cfg->hc_interval_ms) == -1) {
-                    fprintf(stderr, "lb: timerfd_settime: %s\n", strerror(errno));
+                char err[LB_CONFIG_ERR_LEN];
+                if (do_reload(m, err, sizeof err) == -1) {
                     return LOOP_FATAL;
                 }
             }
@@ -193,6 +213,15 @@ static void handle_deadline(struct master *m)
     }
     fprintf(stderr, "lb: stop deadline of %ld ms reached\n", m->stop_ms);
     supervisor_kill_all(m->sup, "stop deadline");
+}
+
+/* -1 = fara limita */
+static long min_timeout(long a, long b)
+{
+    if (a < 0 || b < 0) {
+        return a < 0 ? b : a;
+    }
+    return a < b ? a : b;
 }
 
 /* C4 pasul 5: experiment */
@@ -388,9 +417,16 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    /* inainte de shm: al doilea master se opreste aici, fara sa strice regiunea primului */
+    static struct lb_admin admin;
+    if (lb_admin_open(&admin, cfg.admin_socket) == -1) {
+        return EXIT_FAILURE;
+    }
+
     struct lb_shm *shm = lb_shm_create(LB_SHM_NAME, &cfg);
     if (shm == NULL) {
         fprintf(stderr, "lb: cannot create shm %s: %s\n", LB_SHM_NAME, strerror(errno));
+        lb_admin_close(&admin);
         return EXIT_FAILURE;
     }
     printf("lb: shm %s ready, %zu bytes, generation %llu (pid %d)\n",
@@ -403,12 +439,14 @@ int main(int argc, char **argv)
     if (lb_hc_start(&hc, shm, &cfg, hc_verbose) == -1) {
         fprintf(stderr, "lb: health checker: %s\n", strerror(errno));
         lb_shm_destroy(shm, LB_SHM_NAME);
+        lb_admin_close(&admin);
         return EXIT_FAILURE;
     }
     if (arm_hc_timer(hfd, cfg.hc_interval_ms) == -1) {
         fprintf(stderr, "lb: timerfd_settime: %s\n", strerror(errno));
         lb_hc_stop(&hc);
         lb_shm_destroy(shm, LB_SHM_NAME);
+        lb_admin_close(&admin);
         return EXIT_FAILURE;
     }
 
@@ -417,6 +455,7 @@ int main(int argc, char **argv)
     if (supervisor_init(&sup, &cfg, bin, LB_SHM_NAME, worker_extra, shm, &orig) == -1) {
         lb_hc_stop(&hc);
         lb_shm_destroy(shm, LB_SHM_NAME);
+        lb_admin_close(&admin);
         return EXIT_FAILURE;
     }
     fflush(stdout);
@@ -426,41 +465,50 @@ int main(int argc, char **argv)
         .sup = &sup, .path = path, .cfg = &cfg, .shm = shm,
         .tfd = tfd, .hc = &hc, .hfd = hfd, .stop_ms = stop_ms, .stopping = 0,
     };
-    int fatal = 0;
-    while (!fatal && !(m.stopping && supervisor_running(&sup) == 0)) {
-        long timeout = supervisor_next_timeout_ms(&sup);
-        struct epoll_event evs[4];
-        int n = epoll_wait(ep, evs, 4, timeout > INT_MAX ? INT_MAX : (int)timeout);
+    struct lb_admin_ctx actx = { .shm = shm, .sup = &sup, .reload = do_reload, .reload_arg = &m };
+    if (lb_admin_start(&admin, ep, &actx) == -1) {
+        fprintf(stderr, "lb: admin socket: epoll_ctl: %s\n", strerror(errno));
+        m.fatal = 1;
+    } else {
+        fprintf(stderr, "lb: admin socket %s ready\n", admin.path);
+    }
+    while (!m.fatal && !(m.stopping && supervisor_running(&sup) == 0)) {
+        long timeout = min_timeout(supervisor_next_timeout_ms(&sup), lb_admin_next_timeout_ms(&admin));
+        struct epoll_event evs[16];
+        int n = epoll_wait(ep, evs, 16, timeout > INT_MAX ? INT_MAX : (int)timeout);
         if (n == -1) {
             if (errno == EINTR) {
                 continue;
             }
             fprintf(stderr, "lb: epoll_wait: %s\n", strerror(errno));
-            fatal = 1;
+            m.fatal = 1;
             break;
         }
         for (int i = 0; i < n; i++) {
             if (evs[i].data.fd == sfd) {
                 if (handle_signals(sfd, &m) == LOOP_FATAL) {
-                    fatal = 1;
+                    m.fatal = 1;
                 }
             } else if (evs[i].data.fd == tfd) {
                 handle_deadline(&m);
             } else if (evs[i].data.fd == hfd) {
                 handle_hc_timer(&m);
+            } else {
+                lb_admin_event(&admin, evs[i].data.fd);
             }
         }
-        if (fatal) {
+        if (m.fatal) {
             break;
         }
 
+        lb_admin_tick(&admin);
         supervisor_tick(&sup);
         if (!m.stopping && supervisor_all_gave_up(&sup)) {
             fprintf(stderr, "lb: every worker slot is in a crash loop, exiting\n");
-            fatal = 1;
+            m.fatal = 1;
         }
     }
-    if (fatal) {
+    if (m.fatal) {
         status = EXIT_FAILURE;
     } else {
         fprintf(stderr, "lb: all workers stopped in %lld ms\n",
@@ -487,6 +535,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "lb: shm cleanup: %s\n", strerror(errno));
         status = EXIT_FAILURE;
     }
+    /* ultimul: cat timp calea exista, un master nou nu porneste peste noi */
+    lb_admin_close(&admin);
     printf("lb: shm %s removed, bye\n", LB_SHM_NAME);
     return status;
 }

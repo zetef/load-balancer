@@ -78,3 +78,13 @@ Picked:
 - The master waits for the workers up to a stop deadline of 10 s (longer than the 5 s worker drain), then sends SIGKILL to the ones left. A second SIGTERM or SIGINT to the master sends SIGKILL right away.
 - The worker treats any number of SIGTERM/SIGINT as one drain request (D7).
 - With systemd: KillMode=mixed and TimeoutStopSec above 10 s.
+
+## 17. Admin socket
+The protocol is in docs/admin-protocol.md.
+Picked:
+- One command per connection, key=value lines, then one OK or ERR line. lbctl draws the tables, tests read the raw lines.
+- The master opens the admin socket before the shm region. If another master answers on that path, the new one exits and the running region is not touched (this closes decision 9). On exit the path is removed last, after the region.
+- A leftover socket is removed only if connect says ECONNREFUSED. A file that is not a socket is never removed.
+- Access: mode 0600 (umask around bind, before any thread exists) plus a SO_PEERCRED check, only the master's uid or root. For a shared machine put admin_socket in a private directory (0700), not in /tmp.
+- disable, drain and enable write only admin_state (decision 5), so enable shows the real health.
+- The admin state survives a reload if the backend keeps its name. A backend removed and added again starts ENABLED.
