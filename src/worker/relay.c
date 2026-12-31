@@ -96,9 +96,7 @@ static void endpoint_close(struct lb_endpoint *e)
 {
     if (e->fd == -1)
         return;
-    if (e->in_epoll)
-        epoll_ctl(e->pair->ep, EPOLL_CTL_DEL, e->fd, NULL);
-    close(e->fd);
+    close(e->fd);       /* the only fd of this socket, so epoll drops it too */
     e->fd = -1;
     e->in_epoll = 0;
 }
