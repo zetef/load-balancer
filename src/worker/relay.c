@@ -19,7 +19,9 @@
 #include "net.h"
 #include "worker.h"
 
+#ifndef RELAY_BUF       /* bench/: make DEFS=-DRELAY_BUF=4096 */
 #define RELAY_BUF 16384
+#endif
 
 /* pending bytes: data[off, len) */
 struct buf {
