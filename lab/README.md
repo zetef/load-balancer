@@ -12,6 +12,7 @@ docker compose down
 
 ./run.sh                    # experiments 1-2: rr with a stopped backend, leastconn
 experiments/iphash.sh       # experiment 3
+experiments/faults.sh       # experiment 4: web2 killed, stopped, paused
 ```
 
 The scripts start the lab themselves and take it down at the end. The pass/fail tests are in
@@ -55,7 +56,7 @@ One bridge, `172.28.0.0/24`. `lb.conf` takes only `ip:port`, so everything it na
 | `docker run` N times | `docker compose up --scale loadgen=N` |
 
 ## Image
-Two stages: the first has gcc and make (409 MB), the second only the binaries, glibc and a few tools (141 MB).
+Two stages: the first has gcc and make (409 MB), the second only the binaries, glibc and a few tools (144 MB).
 
 It is Debian and not Alpine. A binary built with glibc does not start on Alpine, which has musl. From the root of the repo, after `make`: `docker run --rm -v "$PWD:/x" alpine:3.22 /x/lb` says `exec /x/lb: no such file or directory`. The file is there, the missing one is its interpreter, `/lib64/ld-linux-x86-64.so.2` (see `file lb`). The code has to be compiled on Alpine, and today that stops at `strerror_r` in `src/master/health.c`: glibc returns a `char *`, musl an `int`.
 
@@ -109,3 +110,27 @@ The request on web2 stays open, so web2 has more connections than the others and
 | loadgen-5 | 172.28.0.132 | 10 x backend 2 |
 
 The worker hashes the client address from accept4, without the port, and takes `hash % number of UP backends`. Both workers read the same backend table, so they get the same result, with no shared cursor. When a backend goes DOWN the number changes and clients can move, also those of the healthy backends.
+
+### 4. Three faults, `experiments/faults.sh`
+client1 starts a request every 100 ms and does not wait for the previous one. web2 is lost for 5 s, then comes back. Counted from the fault until 1 s after web2 is UP again. Health check every 1000 ms with 300 ms timeout, 2 failures for DOWN; connect timeout 500 ms, idle timeout 2000 ms.
+
+| web2 is | Requests | Failed | Slowest answer ms | DOWN after ms | UP after ms | passive_failures |
+|---|---|---|---|---|---|---|
+| killed | 82 | 0 | 7 | 1258 | 2171 | 5 |
+| stopped | 85 | 0 | 507 | 1567 | 2074 | 6 |
+| paused | 62 | 11 | 1504 | - | - | 11 |
+
+UP is counted from the command that brings web2 back, so the start of the container is in it.
+
+| web2 is | Packets between the LB and web2 | Worker log | What the worker does |
+|---|---|---|---|
+| killed (`pkill`) | SYN, RST after 31 us: the kernel of web2 is there, nobody listens on the port | `connect web2: Connection refused` | tries another backend at once |
+| stopped | SYN, then nothing: the address is gone | `connect web2: Connection timed out` | tries another backend after 500 ms |
+| paused | SYN, SYN-ACK, request, ACK, then nothing: the process is frozen, its kernel is not | `idle timeout: web2 did not answer in 2000 ms` | closes the client, no retry |
+
+- After DOWN web2 gets no more connections, so only the requests before it pay for the fault: 5 refused, 6 with 500 ms extra.
+- Stopped gives a timeout and not EHOSTUNREACH. The LB still has the MAC address of web2 in its ARP cache, so the SYN leaves and nobody answers. Without that entry ARP needs about 3 s to give up, and our 500 ms pass first. In one of 3 runs the first connect was still refused: the process dies a moment before the address goes away.
+- Paused stays UP: the health check only connects, and the kernel of web2 accepts that. The clients sent there fail for as long as the pause lasts. The worker does not retry because web2 already has the request and could run it twice. The slowest answer is a request that got to web2 near the end and was answered after the unpause.
+- web1 saw 151 new connections, all from 172.28.0.10. The LB opens its own connection, so a backend never sees the address of a client.
+
+The same faults as pass/fail tests: `fault_refused`, `fault_stopped`, `fault_paused` in `tests/integration`, 3 runs each on the same code, all ok, 0 failed requests in the first two.
