@@ -9,6 +9,7 @@
 #include "relay.h"
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -25,9 +26,9 @@
 
 /* pending bytes: data[off, len) */
 struct buf {
-    char data[RELAY_BUF];
     size_t len;
     size_t off;
+    char data[RELAY_BUF];
 };
 
 struct lb_endpoint {
@@ -52,10 +53,10 @@ struct lb_pair {
     int waiting;        /* we sent it bytes and got none back yet */
     struct lb_endpoint client;
     struct lb_endpoint backend;
-    struct buf c2b;
-    struct buf b2c;
     struct lb_pair *next_dead;
     struct lb_pair *prev, *next;
+    struct buf c2b;     /* last, see new_pair */
+    struct buf b2c;
 };
 
 /* closed in this batch, freed after it */
@@ -442,10 +443,22 @@ int64_t lb_relay_next_deadline(const struct lb_worker *w)
     return at;
 }
 
+/* calloc would also zero both buffers, for every connection */
+static struct lb_pair *new_pair(void)
+{
+    struct lb_pair *p = malloc(sizeof *p);
+    if (p == NULL)
+        return NULL;
+    memset(p, 0, offsetof(struct lb_pair, c2b));
+    p->c2b.len = p->c2b.off = 0;
+    p->b2c.len = p->b2c.off = 0;
+    return p;
+}
+
 struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
                              const struct sockaddr_in *client)
 {
-    struct lb_pair *p = calloc(1, sizeof *p);
+    struct lb_pair *p = new_pair();
     if (p == NULL) {
         close(cfd);
         return NULL;
