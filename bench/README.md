@@ -81,3 +81,18 @@ One buffer per direction. Per start: 6 s of short requests, then 9 downloads of 
 - What 64 KiB costs: p50 about 0.1 ms higher and 10% more kernel cycles per request, in all 4 starts. Same number of instructions, so probably cache misses, not checked. No measurable difference in req/s. Memory when 10k clients read slowly: 0.6 GiB instead of 160 MiB, double if both directions are stuck.
 - Syscalls per request do not change: 18.7 with 16 KiB, 18.8 with 64 KiB (brk).
 - NFR-9 (70% of the direct MB/s) is not met on loopback: about 45%, 38% before. Direct copies each byte twice, through the LB it is four times.
+
+### -O2
+2 starts each, in turns, 64 KiB buffers. Same protocol as above.
+
+| | -O0 | -O2 |
+|---|---|---|
+| Req/s | 17623 - 18288 | 17664 - 17832 |
+| p50 ms | 1.80 - 1.96 | 1.95 - 1.97 |
+| p99 ms | 12 - 15 | 15 |
+| Our instructions per request | 5695 - 5705 | 2926 - 2939 |
+| Our cycles per request | 4600 - 4700 | 3450 - 3480 |
+| Kernel cycles per request | 194000 - 213000 | 212000 - 213000 |
+| LB MB/s | 3390 - 3590 | 3400 - 3445 |
+
+Half the instructions in our code, but our code is 2% of the cycles, so req/s and MB/s do not move. The compiler flags of the worker do not change the kernel. Syscalls stay the same. Kept: it costs nothing and it is how a release is built. `OPT=-O0` turns it off.
