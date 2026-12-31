@@ -112,3 +112,18 @@ Picked:
 - Expired pairs are handled after the epoll batch, not inside it: the batch can still hold an event for the old fd.
 - passive_failures grows for a refused connect, a connect timeout and a backend that got bytes and stayed silent until the idle timeout. It does not grow for a client that stays silent, or for our own errors (no more fds or local ports). It is only a statistic, the health checker alone decides UP and DOWN (decision 5).
 - total_conns counts only connects that worked. active_conns also has the ones in progress, so leastconn sees them.
+
+## 20. Sharing the port between workers
+Measured with `make herd && ./herd shared|exclusive|reuseport`: 4 processes, 1000 connections one after another, 5 runs.
+
+| Listening socket | Accepts that got EAGAIN | Connections per process |
+|---|---|---|
+| one, inherited through fork | 992-1744 | uneven, 505-880 for the busiest |
+| one, with EPOLLEXCLUSIVE | 0 | 999-1000 for one process |
+| one per process, SO_REUSEPORT | 0 | 227-270 each |
+
+Picked:
+- SO_REUSEPORT, one socket per worker. Nobody wakes up for nothing and the kernel spreads the connections by a hash of the addresses and ports.
+- EPOLLEXCLUSIVE also removes the useless wake-ups, but at low traffic the same process is always the one woken.
+- The hash does not know which worker is busy. A connection waits in the queue of its worker even if another one is free.
+- When a worker drains, the connections still in its accept queue get a reset. With 48 clients all the time and 33 SIGTERMs: 34 resets, all in the first 0.5 ms, next to 1.9 million answered requests. We accept this. net.ipv4.tcp_migrate_req=1 (Linux 5.14) would move them to another worker, but it is a setting of the machine, not of the program.
