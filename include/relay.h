@@ -10,7 +10,7 @@ struct lb_endpoint;
 
 struct lb_worker;
 
-/* Picks a backend, connects and registers both fds. Closes cfd on failure. */
+/* Picks a backend and starts the connect. Takes cfd, closes it on failure. */
 struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
                              const struct sockaddr_in *client);
 

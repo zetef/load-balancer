@@ -14,11 +14,11 @@ struct lb_worker {
     struct lb_table            table;
     const struct lb_sched_ops *ops;
     void                      *sched;
-    long                       connect_ms;
     int                        sfd;     /* signalfd for SIGTERM/SIGINT */
     int                        tfd;     /* one timerfd for all the pairs */
     int64_t                    armed;   /* when tfd fires, 0 = not armed */
     int64_t                    now;     /* read once per loop turn */
+    struct lb_timerq           connectq;
     struct lb_timerq           idleq;
 };
 

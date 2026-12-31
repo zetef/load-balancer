@@ -1,5 +1,6 @@
 /* D3 relay: client <-> LB <-> backend.
  *
+ * Connecting: the client is not read until the backend answers (D6).
  * Each direction: read 0 -> EOF -> flush buffer -> shutdown(other, SHUT_WR).
  * Pair closes when both sides got SHUT_WR, or on any error.
  * Buffer pending -> don't read the source (back-pressure).
@@ -10,7 +11,6 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -40,6 +40,7 @@ struct lb_endpoint {
 struct lb_pair {
     int ep;
     int closed;
+    int connecting;
     int bidx;           /* backend slot we hold, -1 = none */
     int tries;
     uint64_t tried;     /* backends already tried for this client */
@@ -76,6 +77,9 @@ static struct buf *buf_from(struct lb_endpoint *e)
 
 static uint32_t wanted(struct lb_endpoint *e)
 {
+    /* the client keeps 0: ERR and HUP are reported anyway */
+    if (e->pair->connecting)
+        return e == &e->pair->backend ? EPOLLOUT : 0;
     uint32_t ev = 0;
     const struct buf *out = buf_from(e);
     const struct buf *in = buf_from(other(e));
@@ -238,11 +242,20 @@ static int update_interest(struct lb_endpoint *e)
     return 0;
 }
 
+static void on_connect(struct lb_pair *p);
+
 void lb_relay_on_event(struct lb_endpoint *e, uint32_t events)
 {
     struct lb_pair *p = e->pair;
     if (p->closed)
         return;
+    if (p->connecting) {
+        if (e == &p->backend)
+            on_connect(p);
+        else if (events & (EPOLLERR | EPOLLHUP))
+            pair_close(p);      /* client gave up */
+        return;
+    }
     struct lb_endpoint *o = other(e);
 
     if (events & EPOLLERR)
@@ -266,6 +279,105 @@ fail:
     pair_close(p);
 }
 
+static int add(struct lb_endpoint *e)
+{
+    e->events = wanted(e);
+    struct epoll_event ev = { .events = e->events, .data.ptr = e };
+    if (epoll_ctl(e->pair->ep, EPOLL_CTL_ADD, e->fd, &ev) == -1)
+        return -1;
+    e->in_epoll = 1;
+    return 0;
+}
+
+/* 0 = under way, the result comes with EPOLLOUT. -1 with errno. */
+static int start_connect(struct lb_pair *p, const struct sockaddr_in *to)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd == -1)
+        return -1;
+    p->backend.fd = fd;
+    if (connect(fd, (const struct sockaddr *)to, sizeof *to) == -1
+        && errno != EINPROGRESS)
+        return -1;
+    p->connecting = 1;
+    lb_timer_start(&p->w->connectq, &p->timer, p->w->now);
+    return add(&p->backend);
+}
+
+/* the errors that are about us, not about the backend */
+static int local_error(int err)
+{
+    return err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM
+        || err == ENOSPC || err == EADDRNOTAVAIL;
+}
+
+/* gives the backend back after a failed connect. -1 = do not try another */
+static int connect_error(struct lb_pair *p, int err)
+{
+    struct lb_table *t = &p->w->table;
+    int i = p->bidx;
+    drop_backend(p);
+    if (local_error(err)) {
+        lb_log(LB_LOG_ERROR, "connect %s: %s", t->name[i], strerror(err));
+        return -1;
+    }
+    /* per connection, so DEBUG; the DOWN transition is logged by the health checker */
+    lb_log(LB_LOG_DEBUG, "connect %s: %s", t->name[i], strerror(err));
+    atomic_fetch_add_explicit(&t->shm->backends[i].passive_failures,
+                              1, memory_order_relaxed);
+    return 0;
+}
+
+/* picks a backend not tried yet and starts the connect. -1 = none left */
+static int next_backend(struct lb_pair *p)
+{
+    struct lb_worker *w = p->w;
+    if (lb_worker_refresh(w) == -1 || w->ops == NULL)
+        return -1;
+    while (p->tries < LB_CONNECT_TRIES) {
+        int i = w->ops->pick(w->sched, &w->table, &p->caddr, p->tried);
+        if (i == -1)
+            return -1;
+        p->tries++;
+        p->tried |= (uint64_t)1 << i;
+        p->bidx = i;
+        lb_backend_acquire(&w->table, i);
+        if (start_connect(p, &w->table.addr[i]) == 0)
+            return 0;
+        if (connect_error(p, errno) == -1)
+            return -1;
+    }
+    return -1;
+}
+
+/* nothing was sent yet, so another backend can take the client */
+static void connect_failed(struct lb_pair *p, int err)
+{
+    if (connect_error(p, err) == -1 || next_backend(p) == -1)
+        pair_close(p);
+}
+
+/* writable does not mean connected: SO_ERROR has the result */
+static void on_connect(struct lb_pair *p)
+{
+    int err = 0;
+    socklen_t len = sizeof err;
+    if (getsockopt(p->backend.fd, SOL_SOCKET, SO_ERROR, &err, &len) == -1)
+        err = errno;
+    if (err != 0) {
+        connect_failed(p, err);
+        return;
+    }
+    struct lb_worker *w = p->w;
+    p->connecting = 0;
+    lb_backend_connected(&w->table, p->bidx);
+    atomic_fetch_add_explicit(&w->table.shm->workers[w->idx].total_conns,
+                              1, memory_order_relaxed);
+    touch(p);
+    if (update_interest(&p->client) == -1 || update_interest(&p->backend) == -1)
+        pair_close(p);
+}
+
 /* No retry: a silent backend already has bytes from this client. An idle
  * client with nothing sent is not the fault of the backend. */
 static void idle_timeout(struct lb_pair *p)
@@ -285,72 +397,18 @@ static void idle_timeout(struct lb_pair *p)
 void lb_relay_expire(struct lb_worker *w)
 {
     struct lb_timer *t;
+    while ((t = lb_timer_expired(&w->connectq, w->now)) != NULL)
+        connect_failed(t->owner, ETIMEDOUT);
     while ((t = lb_timer_expired(&w->idleq, w->now)) != NULL)
         idle_timeout(t->owner);
 }
 
 int64_t lb_relay_next_deadline(const struct lb_worker *w)
 {
-    return w->idleq.head != NULL ? w->idleq.head->at : -1;
-}
-
-/* blocking with SO_SNDTIMEO as connect timeout; non-blocking in D6 */
-static int connect_backend(const struct sockaddr_in *backend, long timeout_ms)
-{
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd == -1)
-        return -1;
-    struct timeval tv = { .tv_sec = timeout_ms / 1000,
-                          .tv_usec = (timeout_ms % 1000) * 1000 };
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == -1
-        || connect(fd, (const struct sockaddr *)backend, sizeof *backend) == -1
-        || lb_set_nonblock(fd) == -1) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
-}
-
-static int add(struct lb_endpoint *e)
-{
-    e->events = wanted(e);
-    struct epoll_event ev = { .events = e->events, .data.ptr = e };
-    if (epoll_ctl(e->pair->ep, EPOLL_CTL_ADD, e->fd, &ev) == -1)
-        return -1;
-    e->in_epoll = 1;
-    return 0;
-}
-
-/* pick and connect, on failure exclude that backend and pick again */
-static int next_backend(struct lb_pair *p)
-{
-    struct lb_worker *w = p->w;
-    if (lb_worker_refresh(w) == -1 || w->ops == NULL)
-        return -1;
-    while (p->tries < LB_CONNECT_TRIES) {
-        int i = w->ops->pick(w->sched, &w->table, &p->caddr, p->tried);
-        if (i == -1)
-            return -1;
-        p->tries++;
-        p->tried |= (uint64_t)1 << i;
-        p->bidx = i;
-        lb_backend_acquire(&w->table, i);
-        p->backend.fd = connect_backend(&w->table.addr[i], w->connect_ms);
-        if (p->backend.fd != -1) {
-            lb_backend_connected(&w->table, i);
-            atomic_fetch_add_explicit(&w->table.shm->workers[w->idx].total_conns,
-                                      1, memory_order_relaxed);
-            return 0;
-        }
-        /* per connection, so DEBUG; the DOWN transition is logged by the health checker */
-        lb_log(LB_LOG_DEBUG, "connect %s: %s", w->table.name[i], strerror(errno));
-        atomic_fetch_add_explicit(&w->table.shm->backends[i].passive_failures,
-                                  1, memory_order_relaxed);
-        drop_backend(p);
-    }
-    return -1;
+    const struct lb_timer *c = w->connectq.head, *i = w->idleq.head;
+    if (c == NULL || i == NULL)
+        return c != NULL ? c->at : i != NULL ? i->at : -1;
+    return c->at < i->at ? c->at : i->at;
 }
 
 struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
@@ -379,15 +437,15 @@ struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
     live = p;
     n_live++;
 
-    if (next_backend(p) == -1) {
-        pair_close(p);      /* no backend: client sees the close right away */
-        return NULL;
-    }
-    if (add(&p->client) == -1 || add(&p->backend) == -1) {
+    p->connecting = 1;
+    if (add(&p->client) == -1) {
         lb_log(LB_LOG_ERROR, "epoll_ctl ADD: %s", strerror(errno));
         pair_close(p);
         return NULL;
     }
-    touch(p);
+    if (next_backend(p) == -1) {
+        pair_close(p);      /* no backend: client sees the close right away */
+        return NULL;
+    }
     return p;
 }

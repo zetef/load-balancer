@@ -46,7 +46,7 @@ int main(int argc, char **argv)
         } else if (strcmp(opt, "--shm") == 0) {
             shm_name = val;
         } else if (strcmp(opt, "--connect-timeout") == 0 && parse_long(val, 1, 600000, &v) == 0) {
-            w.connect_ms = v;
+            w.connectq.ms = v;
         } else if (strcmp(opt, "--idle-timeout") == 0 && parse_long(val, 1, 86400000, &v) == 0) {
             w.idleq.ms = v;
         } else if (strcmp(opt, "--log-level") == 0 && lb_log_parse_level(val, &level) == 0) {
@@ -57,7 +57,7 @@ int main(int argc, char **argv)
         }
     }
     if (w.idx < 0 || listen_s == NULL || shm_name == NULL
-        || w.connect_ms == 0 || w.idleq.ms == 0)
+        || w.connectq.ms == 0 || w.idleq.ms == 0)
         return usage(argv[0]);
 
     char role[16];
