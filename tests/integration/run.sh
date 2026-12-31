@@ -321,6 +321,42 @@ test_respawn() {
     assert_eq "failed after respawn" "$(loop_failed_after $(($(iso_ms "$t0") + ms)))" 0
 }
 
+def worker_term "FR-9" "SIGTERM on each of 4 workers under load: all of them drain, at most 1% of the requests cut"
+test_worker_term() {
+    local c i t0 all failed pids=()
+    WORKERS=4 RESTARTS=4
+    setup
+    for c in client1 client2 client3; do
+        in_c "$c" rm -f /tmp/stop
+        in_c "$c" sh -c "for i in \$(seq 20); do
+            while [ ! -e /tmp/stop ]; do
+                curl -s -m 10 -o /dev/null -w '%{exitcode}\n' $URL
+            done & done; wait" > "$WORK/term.$c" &
+        pids+=($!)
+    done
+    for i in 0 1 2 3; do
+        sleep 0.5       # trafic pe toti 4 intre doua semnale
+        t0=$(iso)
+        in_c lb kill -TERM "$(worker "$i" pid)"
+        wait_for 7000 "worker $i drained" logged "$t0" "worker$i.* drained, exiting"
+        wait_for 3000 "worker $i listening again" logged "$t0" "worker$i.* listening on"
+    done
+    for c in client1 client2 client3; do
+        in_c "$c" touch /tmp/stop
+    done
+    for i in "${pids[@]}"; do
+        wait "$i"
+    done
+    all=$(cat "$WORK"/term.* | wc -l)
+    failed=$(cat "$WORK"/term.* | awk '$1 != 0 { n++ } END { print n + 0 }')
+    rec requests "$all"
+    rec failed "$failed"
+    # reset la connect, send sau recv: socketul inchis; 52 (inchis fara raspuns) sau 28 ar fi un bug
+    assert_eq "other curl codes" "$(cat "$WORK"/term.* | awk '!/^(0|7|55|56)$/' | sort -u | paste -sd,)" ""
+    assert_ge "requests" "$all" 500
+    assert_le "failed requests" $((failed * 100)) "$all"
+}
+
 def crash_open "FR-8 NFR-2" "kill -9 on a worker with an open request: active_conns back to 0 (contract decision)"
 test_crash_open() {
     local i t0 out
