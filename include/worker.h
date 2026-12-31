@@ -19,6 +19,10 @@ struct lb_worker {
     int                        tfd;     /* one timerfd for all the pairs */
     int64_t                    armed;   /* when tfd fires, 0 = not armed */
     int64_t                    now;     /* read once per loop turn */
+    int                        max_pairs;   /* from RLIMIT_NOFILE */
+    int                        paused;      /* not accepting for now */
+    int64_t                    accept_at;   /* no accept before this */
+    int64_t                    warn_at;     /* one "fd limit" line per second */
     int64_t                    admin_at;    /* next look at admin_state */
     struct lb_timerq           connectq;
     struct lb_timerq           idleq;

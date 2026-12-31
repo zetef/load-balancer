@@ -28,6 +28,7 @@
 #include "worker.h"
 
 #define MAX_EVENTS 64
+#define ACCEPT_PAUSE_MS 100
 
 static char listener_tag;   /* only its address matters */
 static char signal_tag;
@@ -41,10 +42,10 @@ static void close_conn(int ep, struct lb_conn *c)
     lb_conn_free(c);
 }
 
-/* Accept every pending connection (until EAGAIN) and register it. */
+/* Accept every pending connection (until EAGAIN or the limit) and register it. */
 static void accept_all(int ep, int lfd, struct lb_worker *w)
 {
-    for (;;) {
+    while (w == NULL || lb_relay_live() < w->max_pairs) {
         struct sockaddr_in client;
         socklen_t len = sizeof client;
         int cfd = accept4(lfd, (struct sockaddr *)&client, &len,
@@ -52,8 +53,11 @@ static void accept_all(int ep, int lfd, struct lb_worker *w)
         if (cfd == -1) {
             if (errno == EINTR || errno == ECONNABORTED)
                 continue;               /* skip this one */
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-                lb_log(LB_LOG_ERROR, "accept4: %s", strerror(errno));   /* EMFILE etc: keep serving */
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                lb_log(LB_LOG_ERROR, "accept4: %s", strerror(errno));   /* ENFILE etc: keep serving */
+                if (w != NULL)
+                    w->accept_at = w->now + ACCEPT_PAUSE_MS;
+            }
             return;
         }
         if (w != NULL) {
@@ -128,11 +132,33 @@ static void on_timer(struct lb_worker *w)
         w->armed = 0;
 }
 
+/* Level-triggered: a listener we can't accept from would wake us forever.
+ * Paused, the clients wait in the kernel queue. */
+static int update_listener(int ep, int lfd, struct lb_worker *w)
+{
+    int full = lb_relay_live() >= w->max_pairs;
+    int pause = full || w->now < w->accept_at;
+    if (pause == w->paused)
+        return 0;
+    struct epoll_event ev = { .events = pause ? 0 : EPOLLIN, .data.ptr = &listener_tag };
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, lfd, &ev) == -1)
+        return -1;
+    w->paused = pause;
+    if (full && w->now >= w->warn_at) {
+        lb_log(LB_LOG_WARN, "%d connections open, the fd limit: accept paused",
+               lb_relay_live());
+        w->warn_at = w->now + 1000;
+    }
+    return 0;
+}
+
 /* Only moves the timer earlier. If a deadline was pushed back in the
  * meantime we wake up once for nothing, but save a syscall per read. */
 static int arm_timer(struct lb_worker *w)
 {
     int64_t at = lb_relay_next_deadline(w);
+    if (w->now < w->accept_at && (at == -1 || w->accept_at < at))
+        at = w->accept_at;
     if (at == -1 || (w->armed != 0 && w->armed <= at))
         return 0;
     struct itimerspec its = {
@@ -200,6 +226,8 @@ int lb_loop_run(int lfd, struct lb_worker *w)
         }
         if (w != NULL) {
             lb_relay_expire(w);
+            if (drain_end < 0 && update_listener(ep, lfd, w) == -1)
+                lb_log(LB_LOG_ERROR, "epoll_ctl MOD: %s", strerror(errno));
             if (arm_timer(w) == -1)
                 lb_log(LB_LOG_ERROR, "timerfd_settime: %s", strerror(errno));
         }

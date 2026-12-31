@@ -2,9 +2,11 @@
  *           --connect-timeout <ms> --idle-timeout <ms>      (decision 14)
  *           [--log-level error|warn|info|debug]             (decision 18) */
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -23,6 +25,18 @@ static int usage(const char *prog)
                     " --connect-timeout <ms> --idle-timeout <ms>"
                     " [--log-level error|warn|info|debug]\n", prog);
     return 2;
+}
+
+/* 2 fds per pair, a few kept for the listener, epoll, signalfd, timerfd, log */
+static int max_pairs(void)
+{
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == -1)
+        return -1;
+    rl.rlim_cur = rl.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &rl) == -1)
+        return -1;
+    return rl.rlim_max > INT_MAX ? INT_MAX / 2 : ((int)rl.rlim_max - 16) / 2;
 }
 
 int main(int argc, char **argv)
@@ -95,12 +109,19 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    w.max_pairs = max_pairs();
+    if (w.max_pairs < 1) {
+        lb_log(LB_LOG_ERROR, "RLIMIT_NOFILE is too small");
+        return 1;
+    }
+
     int lfd = lb_listen_tcp_shared(&listen_addr, BACKLOG);
     if (lfd == -1) {
         lb_log(LB_LOG_ERROR, "listen %s: %s", listen_s, strerror(errno));
         return 1;
     }
-    lb_log(LB_LOG_INFO, "listening on %s", listen_s);
+    lb_log(LB_LOG_INFO, "listening on %s, at most %d connections",
+           listen_s, w.max_pairs);
 
     int rc = lb_loop_run(lfd, &w);
     if (rc == -1)
