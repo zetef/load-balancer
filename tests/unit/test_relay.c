@@ -272,6 +272,45 @@ static void test_client_fin(void)
     printf("ok   request and FIN sent before the backend was connected\n");
 }
 
+/* the pair closes while the client still has most of the answer to read */
+static void test_slow_client(void)
+{
+    enum { TOTAL = 512 * 1024, STEP = 32 * 1024 };
+    static char out[TOTAL], in[TOTAL];
+    for (int i = 0; i < TOTAL; i++)
+        out[i] = (char)(i % 251);
+    setup();
+    int b1 = add_backend(0, 8);
+    int c = open_client();
+    assert(shutdown(c, SHUT_WR) == 0);
+    run();
+    int s = accept4(b1, NULL, NULL, SOCK_NONBLOCK);
+    assert(s >= 0 && got_eof(s));
+
+    int sent = 0, got = 0, unread = 0;
+    while (got < TOTAL) {
+        if (sent < TOTAL) {
+            ssize_t n = send(s, out + sent, TOTAL - sent, MSG_NOSIGNAL);
+            assert(n > 0 || errno == EAGAIN);
+            if (n > 0 && (sent += (int)n) == TOTAL)
+                close(s);
+        }
+        run();
+        if (lb_relay_live() == 0 && unread == 0)
+            unread = TOTAL - got;
+        int want = TOTAL - got < STEP ? TOTAL - got : STEP;
+        ssize_t n = read(c, in + got, want);
+        assert(n > 0);
+        got += (int)n;
+    }
+    assert(unread > STEP);
+    assert(got_eof(c) && memcmp(in, out, TOTAL) == 0);
+    close(c);
+    close(b1);
+    teardown();
+    printf("ok   slow client gets the whole answer, %d bytes after the close\n", unread);
+}
+
 static void test_idle(void)
 {
     setup();
@@ -356,6 +395,7 @@ int main(void)
     test_all_dead();
     test_client_reset();
     test_client_fin();
+    test_slow_client();
     test_idle();
     test_disable();
     test_disable_connecting();

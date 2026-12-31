@@ -187,7 +187,8 @@ static int pump(struct lb_endpoint *from, struct lb_endpoint *to)
     if (flush(b, to) == -1)
         return -1;
     if (from->eof && b->len == 0 && !to->shut_wr) {
-        if (shutdown(to->fd, SHUT_WR) == -1)
+        /* the other direction is done: the pair closes now, close sends the FIN */
+        if (!from->shut_wr && shutdown(to->fd, SHUT_WR) == -1)
             return -1;
         to->shut_wr = 1;
     }
