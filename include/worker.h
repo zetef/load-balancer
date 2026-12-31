@@ -7,6 +7,7 @@
 
 #define LB_CONNECT_TRIES 3
 #define LB_DRAIN_MS      5000
+#define LB_ADMIN_MS      500    /* how often open pairs look at admin_state */
 
 /* State of one worker process. */
 struct lb_worker {
@@ -18,6 +19,7 @@ struct lb_worker {
     int                        tfd;     /* one timerfd for all the pairs */
     int64_t                    armed;   /* when tfd fires, 0 = not armed */
     int64_t                    now;     /* read once per loop turn */
+    int64_t                    admin_at;    /* next look at admin_state */
     struct lb_timerq           connectq;
     struct lb_timerq           idleq;
 };

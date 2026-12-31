@@ -16,7 +16,8 @@ struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
 
 void lb_relay_on_event(struct lb_endpoint *e, uint32_t events);
 
-/* Handles the timeouts passed at w->now. Call it after the event batch: a
+/* Handles the timeouts passed at w->now and the backends disabled meanwhile.
+ * Call it after the event batch: a
  * pair closed or moved here can still have an event waiting in it. */
 void lb_relay_expire(struct lb_worker *w);
 

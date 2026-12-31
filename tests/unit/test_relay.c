@@ -203,7 +203,6 @@ static void test_connect_timeout(void)
     fill_queue(0, full, 4);
     int c = open_client();
     run();
-    assert(lb_relay_next_deadline(&w) == w.now + CONNECT_MS);
     advance(CONNECT_MS - 1);
     assert(fails(0) == 0);
     advance(1);
@@ -301,6 +300,54 @@ static void test_idle(void)
     printf("ok   idle timeout, counted only when the backend owes an answer\n");
 }
 
+static void test_disable(void)
+{
+    setup();
+    int b1 = add_backend(0, 8), b2 = add_backend(1, 8);
+    int c1 = open_client(), c2 = open_client();
+    run();
+    advance(0);
+    assert(lb_relay_live() == 2);
+    assert(lb_relay_next_deadline(&w) == w.now + LB_ADMIN_MS);
+
+    atomic_store(&w.table.shm->backends[1].admin_state, LB_ADMIN_DRAIN);
+    advance(LB_ADMIN_MS);
+    assert(lb_relay_live() == 2);
+
+    atomic_store(&w.table.shm->backends[0].admin_state, LB_ADMIN_DISABLED);
+    advance(LB_ADMIN_MS);
+    assert(lb_relay_live() == 1 && got_eof(c1) && !got_eof(c2));
+    assert(fails(0) == 0);
+    close(c1);
+    reset(c2);
+    run();
+    close(b1);
+    close(b2);
+    teardown();
+    printf("ok   disable cuts the open pairs, drain does not\n");
+}
+
+/* disabled while connecting: the client moves to web2, nobody is blamed */
+static void test_disable_connecting(void)
+{
+    setup();
+    int b1 = add_backend(0, 0), b2 = add_backend(1, 8), full[4];
+    fill_queue(0, full, 4);
+    int c = open_client();
+    run();
+    atomic_store(&w.table.shm->backends[0].admin_state, LB_ADMIN_DISABLED);
+    advance(0);
+    run();
+    assert(lb_relay_live() == 1 && fails(0) == 0 && total(1) == 1);
+    reset(c);
+    run();
+    close_all(full, 4);
+    close(b1);
+    close(b2);
+    teardown();
+    printf("ok   disable during the connect moves the client\n");
+}
+
 int main(void)
 {
     int before = count_fds();
@@ -310,6 +357,8 @@ int main(void)
     test_client_reset();
     test_client_fin();
     test_idle();
+    test_disable();
+    test_disable_connecting();
     assert(count_fds() == before);
     printf("ok   no fd left open\n");
     return 0;

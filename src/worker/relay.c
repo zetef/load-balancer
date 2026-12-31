@@ -394,8 +394,34 @@ static void idle_timeout(struct lb_pair *p)
     pair_close(p);
 }
 
+/* lbctl disable also cuts the open connections, drain lets them finish.
+ * The master writes only admin_state, so we have to look at it. */
+static void cut_disabled(struct lb_worker *w)
+{
+    int cut = 0;
+    struct lb_pair *next;
+    for (struct lb_pair *p = live; p != NULL; p = next) {
+        next = p->next;
+        if (!lb_table_disabled(&w->table, p->bidx))
+            continue;
+        if (p->connecting) {        /* nothing sent, so it can still move */
+            drop_backend(p);
+            if (next_backend(p) == 0)
+                continue;
+        }
+        pair_close(p);
+        cut++;
+    }
+    if (cut > 0)
+        lb_log(LB_LOG_INFO, "backend disabled, %d open connections closed", cut);
+}
+
 void lb_relay_expire(struct lb_worker *w)
 {
+    if (w->now >= w->admin_at) {
+        cut_disabled(w);
+        w->admin_at = w->now + LB_ADMIN_MS;
+    }
     struct lb_timer *t;
     while ((t = lb_timer_expired(&w->connectq, w->now)) != NULL)
         connect_failed(t->owner, ETIMEDOUT);
@@ -405,10 +431,14 @@ void lb_relay_expire(struct lb_worker *w)
 
 int64_t lb_relay_next_deadline(const struct lb_worker *w)
 {
-    const struct lb_timer *c = w->connectq.head, *i = w->idleq.head;
-    if (c == NULL || i == NULL)
-        return c != NULL ? c->at : i != NULL ? i->at : -1;
-    return c->at < i->at ? c->at : i->at;
+    if (live == NULL)
+        return -1;
+    int64_t at = w->admin_at;
+    if (w->connectq.head != NULL && w->connectq.head->at < at)
+        at = w->connectq.head->at;
+    if (w->idleq.head != NULL && w->idleq.head->at < at)
+        at = w->idleq.head->at;
+    return at;
 }
 
 struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,

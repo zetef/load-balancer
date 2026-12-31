@@ -82,6 +82,12 @@ int lb_table_usable(const struct lb_table *t, int i)
         && atomic_load_explicit(&b->admin_state, memory_order_relaxed) == LB_ADMIN_ENABLED;
 }
 
+int lb_table_disabled(const struct lb_table *t, int i)
+{
+    return atomic_load_explicit(&t->shm->backends[i].admin_state,
+                                memory_order_relaxed) == LB_ADMIN_DISABLED;
+}
+
 /* counters publish nothing else: relaxed is enough */
 void lb_backend_acquire(const struct lb_table *t, int i)
 {

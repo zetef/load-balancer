@@ -230,6 +230,29 @@ test_drain() {
     wait_for 2000 "active 0" is_field web1 active 0
 }
 
+def disable "FR-6" "open request on disabled web1 is cut within a second, the others go on"
+test_disable() {
+    local out t0
+    DELAY[1]=4000
+    setup
+    ctl disable web2 > /dev/null
+    ctl disable web3 > /dev/null
+    slow_start client1
+    wait_for 2000 "request open on web1" is_field web1 active 1
+    ctl enable web2 > /dev/null
+    ctl enable web3 > /dev/null
+    t0=$(now_ms)
+    ctl disable web1 > /dev/null
+    wait_for 2000 "active 0" is_field web1 active 0
+    rec cut_ms $(($(now_ms) - t0))
+    assert_le "time to cut" $(($(now_ms) - t0)) $((500 + MARGIN))
+    slow_wait
+    assert_eq "curl exit code of the cut request (52: no answer)" "$SLOW_RC" 52
+    out=$(hits client2 10)
+    assert_eq "answers" "$(lines "$out")" 10
+    assert_eq "new requests on web1" "$(count "$out" 1)" 0
+}
+
 def reload "FR-7" "SIGHUP adds web4, lbctl reload removes web1; same master and workers"
 test_reload() {
     local out started pids
