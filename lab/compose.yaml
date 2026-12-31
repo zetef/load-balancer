@@ -1,8 +1,13 @@
-# T2 lab: lb (master + 2 workers) in front of 3 backends on one bridge.
-# lb.conf needs IPv4 addresses, so every container has a fixed one.
+# D10 lab: lb (master + workers) in front of 3 backends on one bridge.
+# lb.conf needs IPv4 addresses, so everything except loadgen has a fixed one.
 x-lab-image: &lab
   image: lb-lab
   init: true
+
+# backend is not the main process: pkill backend leaves the container and its IP up
+x-web: &web
+  <<: *lab
+  command: ["sh", "-c", "(backend $$ID 9000 --bind 0.0.0.0 --delay $$DELAY &); exec sleep infinity"]
 
 services:
   lb:
@@ -13,42 +18,75 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - ./:/etc/lb:ro     # the directory, so an edit + SIGHUP is seen
+      - ${LAB_CONF:-./}:/etc/lb:ro     # the directory, so an edit + SIGHUP is seen
     depends_on: [web1, web2, web3]
+    cpus: ${LB_CPUS:-0}                # 0 = no limit
+    cpuset: ${LB_CPUSET:-}
+    ulimits:
+      nofile: ${LB_NOFILE:-65536}
+    sysctls:
+      net.core.somaxconn: ${LB_SOMAXCONN:-4096}
     networks:
       lab:
         ipv4_address: 172.28.0.10
 
   web1:
-    <<: *lab
-    command: ["backend", "1", "9000", "--bind", "0.0.0.0"]
+    <<: *web
+    environment: { ID: 1, DELAY: "${WEB1_DELAY:-0}" }
     networks:
       lab:
         ipv4_address: 172.28.0.11
 
   web2:
-    <<: *lab
-    command: ["backend", "2", "9000", "--bind", "0.0.0.0", "--delay", "${WEB2_DELAY:-0}"]
+    <<: *web
+    environment: { ID: 2, DELAY: "${WEB2_DELAY:-0}" }
     networks:
       lab:
         ipv4_address: 172.28.0.12
 
   web3:
-    <<: *lab
-    command: ["backend", "3", "9000", "--bind", "0.0.0.0"]
+    <<: *web
+    environment: { ID: 3, DELAY: "${WEB3_DELAY:-0}" }
     networks:
       lab:
         ipv4_address: 172.28.0.13
 
-  client:
+  client1:
     <<: *lab
     command: ["sleep", "infinity"]
     networks:
       lab:
-        ipv4_address: 172.28.0.100
+        ipv4_address: 172.28.0.21
+
+  client2:
+    <<: *lab
+    command: ["sleep", "infinity"]
+    networks:
+      lab:
+        ipv4_address: 172.28.0.22
+
+  client3:
+    <<: *lab
+    command: ["sleep", "infinity"]
+    networks:
+      lab:
+        ipv4_address: 172.28.0.23
+
+  # wrk, ab. More of them: docker compose up -d --scale loadgen=4
+  loadgen:
+    image: lb-bench
+    init: true
+    build: ../bench
+    sysctls:
+      # many short connections: more ports, and TIME_WAIT ones can be used again after 1 s
+      net.ipv4.ip_local_port_range: "1024 65000"
+      net.ipv4.tcp_tw_reuse: 1
+    networks: [lab]
 
 networks:
   lab:
     ipam:
       config:
         - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
+          ip_range: 172.28.0.128/25     # for loadgen, away from the fixed ones
