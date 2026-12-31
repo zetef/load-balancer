@@ -48,3 +48,18 @@ As the Makefile builds it: no -O2, 16 KiB buffers. 50 connections, 3 backends, r
 Removed:
 - The two DEL (21.7 -> 19.7): close takes the fd out of epoll by itself when no other fd points to the same socket. The worker never forks and never duplicates a connection. The DEL in `update_interest` stays, there the fd is still open and EPOLLHUP would be reported forever.
 - The last shutdown (19.7 -> 18.7): when the other direction is already done the pair closes right after, and close sends the FIN after the bytes still queued. It would send RST only with unread data, and here everything was read up to the FIN.
+
+## Optimizations
+Old and new are started in turns (A B B A ...), one LB start per run, 1 worker, 50 connections, 3 backends. Compare only inside this table, the baseline is from another hour.
+
+### Three syscalls less per request
+10 starts each, 8 s per start. Instructions and cycles: `perf stat` on the worker for 4 s, divided by the connections it counted in that time, 3 starts each.
+
+| | Old (d628fdc) | New (8097ac5) |
+|---|---|---|
+| Syscalls per request | 21.7 | 18.7 |
+| Req/s, median (min - max) | 18273 (17857 - 19235) | 18414 (18083 - 18649) |
+| Kernel instructions per request | 237920 - 238473 | 236472 - 236911 |
+| Kernel cycles per request | 194745 - 196393 | 194774 - 197365 |
+
+No measurable difference in req/s or cycles. Only 0.6% fewer kernel instructions: close still has to do the work of the DEL and of the FIN, we save just the entry into the kernel. A request opens and closes two TCP connections, and that is where the 237000 instructions go. Kept, because the code is shorter and the behavior is the same.
