@@ -4,7 +4,8 @@
  * Each direction: read 0 -> EOF -> flush buffer -> shutdown(other, SHUT_WR).
  * Pair closes when both sides got SHUT_WR, or on any error.
  * Buffer pending -> don't read the source (back-pressure).
- * 2 x 16 KiB per pair, ~320 MiB for 10k pairs.
+ * 2 x 64 KiB per pair, but only the pages that got data use memory.
+ * Worst case ~1.2 GiB for 10k pairs.
  */
 #include "relay.h"
 
@@ -21,7 +22,7 @@
 #include "worker.h"
 
 #ifndef RELAY_BUF       /* bench/: make DEFS=-DRELAY_BUF=4096 */
-#define RELAY_BUF 16384
+#define RELAY_BUF 65536
 #endif
 
 /* pending bytes: data[off, len) */
