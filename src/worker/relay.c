@@ -45,6 +45,8 @@ struct lb_pair {
     uint64_t tried;     /* backends already tried for this client */
     struct sockaddr_in caddr;
     struct lb_worker *w;
+    struct lb_timer timer;
+    int waiting;        /* we sent it bytes and got none back yet */
     struct lb_endpoint client;
     struct lb_endpoint backend;
     struct buf c2b;
@@ -110,6 +112,7 @@ static void pair_close(struct lb_pair *p)
     if (p->closed)
         return;
     p->closed = 1;
+    lb_timer_stop(&p->timer);
     drop_backend(p);
     endpoint_close(&p->client);
     atomic_fetch_sub_explicit(&p->w->table.shm->workers[p->w->idx].active_conns,
@@ -145,11 +148,18 @@ void lb_relay_reap(void)
     }
 }
 
-/* MSG_NOSIGNAL: EPIPE instead of SIGPIPE */
-static int flush(struct buf *b, int fd)
+/* bytes moved: push the idle deadline back */
+static void touch(struct lb_pair *p)
 {
+    lb_timer_start(&p->w->idleq, &p->timer, p->w->now);
+}
+
+/* MSG_NOSIGNAL: EPIPE instead of SIGPIPE */
+static int flush(struct buf *b, struct lb_endpoint *to)
+{
+    struct lb_pair *p = to->pair;
     while (b->off < b->len) {
-        ssize_t n = send(fd, b->data + b->off, b->len - b->off, MSG_NOSIGNAL);
+        ssize_t n = send(to->fd, b->data + b->off, b->len - b->off, MSG_NOSIGNAL);
         if (n == -1) {
             if (errno == EINTR)
                 continue;
@@ -158,6 +168,9 @@ static int flush(struct buf *b, int fd)
             return -1;
         }
         b->off += (size_t)n;
+        touch(p);
+        if (to == &p->backend)
+            p->waiting = 1;
     }
     b->off = b->len = 0;
     return 0;
@@ -167,7 +180,7 @@ static int flush(struct buf *b, int fd)
 static int pump(struct lb_endpoint *from, struct lb_endpoint *to)
 {
     struct buf *b = buf_from(from);
-    if (flush(b, to->fd) == -1)
+    if (flush(b, to) == -1)
         return -1;
     if (from->eof && b->len == 0 && !to->shut_wr) {
         if (shutdown(to->fd, SHUT_WR) == -1)
@@ -195,6 +208,9 @@ static int fill(struct lb_endpoint *e)
     b->off = 0;
     /* bytes_out: sent to the backend, bytes_in: received from it */
     struct lb_pair *p = e->pair;
+    touch(p);
+    if (e == &p->backend)
+        p->waiting = 0;
     struct lb_backend *bk = &p->w->table.shm->backends[p->bidx];
     atomic_fetch_add_explicit(e == &p->client ? &bk->bytes_out : &bk->bytes_in,
                               (uint64_t)n, memory_order_relaxed);
@@ -248,6 +264,34 @@ void lb_relay_on_event(struct lb_endpoint *e, uint32_t events)
 
 fail:
     pair_close(p);
+}
+
+/* No retry: a silent backend already has bytes from this client. An idle
+ * client with nothing sent is not the fault of the backend. */
+static void idle_timeout(struct lb_pair *p)
+{
+    struct lb_table *t = &p->w->table;
+    if (p->waiting) {
+        lb_log(LB_LOG_WARN, "idle timeout: %s did not answer in %ld ms",
+               t->name[p->bidx], p->w->idleq.ms);
+        atomic_fetch_add_explicit(&t->shm->backends[p->bidx].passive_failures,
+                                  1, memory_order_relaxed);
+    } else {
+        lb_log(LB_LOG_DEBUG, "idle timeout: closing the client of %s", t->name[p->bidx]);
+    }
+    pair_close(p);
+}
+
+void lb_relay_expire(struct lb_worker *w)
+{
+    struct lb_timer *t;
+    while ((t = lb_timer_expired(&w->idleq, w->now)) != NULL)
+        idle_timeout(t->owner);
+}
+
+int64_t lb_relay_next_deadline(const struct lb_worker *w)
+{
+    return w->idleq.head != NULL ? w->idleq.head->at : -1;
 }
 
 /* blocking with SO_SNDTIMEO as connect timeout; non-blocking in D6 */
@@ -321,6 +365,7 @@ struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
     p->w = w;
     p->bidx = -1;
     p->caddr = *client;
+    p->timer.owner = p;
     p->client.pair = p;
     p->client.fd = cfd;
     p->backend.pair = p;
@@ -343,5 +388,6 @@ struct lb_pair *lb_pair_open(int ep, int cfd, struct lb_worker *w,
         pair_close(p);
         return NULL;
     }
+    touch(p);
     return p;
 }

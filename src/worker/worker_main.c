@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include "config.h"
@@ -26,7 +27,7 @@ static int usage(const char *prog)
 
 int main(int argc, char **argv)
 {
-    struct lb_worker w = { .idx = -1, .sfd = -1 };
+    struct lb_worker w = { .idx = -1, .sfd = -1, .tfd = -1 };
     struct sockaddr_in listen_addr;
     const char *listen_s = NULL, *shm_name = NULL;
     enum lb_log_level level = LB_LOG_INFO;
@@ -47,7 +48,7 @@ int main(int argc, char **argv)
         } else if (strcmp(opt, "--connect-timeout") == 0 && parse_long(val, 1, 600000, &v) == 0) {
             w.connect_ms = v;
         } else if (strcmp(opt, "--idle-timeout") == 0 && parse_long(val, 1, 86400000, &v) == 0) {
-            w.idle_ms = v;
+            w.idleq.ms = v;
         } else if (strcmp(opt, "--log-level") == 0 && lb_log_parse_level(val, &level) == 0) {
             continue;
         } else {
@@ -55,7 +56,8 @@ int main(int argc, char **argv)
             return usage(argv[0]);
         }
     }
-    if (w.idx < 0 || listen_s == NULL || shm_name == NULL || w.connect_ms == 0)
+    if (w.idx < 0 || listen_s == NULL || shm_name == NULL
+        || w.connect_ms == 0 || w.idleq.ms == 0)
         return usage(argv[0]);
 
     char role[16];
@@ -74,6 +76,12 @@ int main(int argc, char **argv)
     w.sfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     if (w.sfd == -1) {
         lb_log(LB_LOG_ERROR, "signalfd: %s", strerror(errno));
+        return 1;
+    }
+    /* MONOTONIC: changing the date must not fire the timeouts */
+    w.tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (w.tfd == -1) {
+        lb_log(LB_LOG_ERROR, "timerfd_create: %s", strerror(errno));
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -100,6 +108,7 @@ int main(int argc, char **argv)
         lb_log(LB_LOG_INFO, "drained, exiting");
     w.ops->destroy(w.sched);
     close(w.sfd);
+    close(w.tfd);
     lb_table_detach(w.table.shm);
     return rc == -1 ? 1 : 0;
 }
