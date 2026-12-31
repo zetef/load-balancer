@@ -129,7 +129,7 @@ test_fault_stopped() {
     assert_le "slowest request" "$LOOP_MAX" $((CONNECT + MARGIN))
 }
 
-def fault_paused "FR-5" "container paused: health check keeps it UP; idle timeout closes the client (needs D6)"
+def fault_paused "FR-5" "container paused: health check keeps it UP; idle timeout closes the client"
 test_fault_paused() {
     local t0 out hung fails
     IDLE=2000
@@ -149,9 +149,8 @@ test_fault_paused() {
     fails=$(stat_of web2 fails)
     rec hung "$hung"
     rec passive_failures "$fails"
-    if [ "$hung" -gt 0 ] || [ "$fails" -eq 0 ]; then
-        todo "idle timeout not in the worker yet (D6): $hung clients left hanging"
-    fi
+    assert_eq "clients left hanging" "$hung" 0
+    assert_ge "passive failures of web2" "$fails" 1
     docker unpause "${CID[web2]}" > /dev/null
     out=$(hits client1 9)
     assert_ge "web2 serves again" "$(count "$out" 2)" 1
