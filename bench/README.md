@@ -31,18 +31,20 @@ As the Makefile builds it: no -O2, 16 KiB buffers. 50 connections, 3 backends, r
 - One worker is idle about 17% of the time at 50 connections. In those gaps wrk is running (2.7 of its 3 threads), so the two work in turns. Not the cause: retransmissions, the accept queue, the number of backends (1 to 16), sleeping cores, wrk on faster cores. Still open.
 
 ## Syscalls per request
-`bench/syscalls.sh`, 10000 requests from ab, 10 connections, 3 runs with the same result: 21.7 per request.
+`bench/syscalls.sh`, 10000 requests from ab, 10 connections. The baseline has 21.7 per request, now 18.7.
 
-| Syscall | Per request | Why |
-|---|---|---|
-| epoll_ctl | 7 | ADD client, ADD backend; MOD both to EPOLLIN after the connect; MOD backend to 0 after its FIN; DEL both before close |
-| recvfrom | 4 | request, answer, FIN of the backend, FIN of the client |
-| sendto | 2 | request, answer |
-| shutdown | 2 | each FIN is passed on to the other side |
-| close | 2 | client, backend |
-| accept4 | 1.1 | the client, plus the EAGAIN that ends the loop |
-| socket, connect | 1 + 1 | connection to the backend |
-| getsockopt | 1 | SO_ERROR, the result of the non-blocking connect |
-| epoll_wait | 0.5 | one call returns the events of several connections |
+| Syscall | Baseline | Now | Why |
+|---|---|---|---|
+| epoll_ctl | 7 | 5 | ADD client, ADD backend; MOD both to EPOLLIN after the connect; MOD backend to 0 after its FIN; baseline: DEL both before close |
+| recvfrom | 4 | 4 | request, answer, FIN of the backend, FIN of the client |
+| sendto | 2 | 2 | request, answer |
+| shutdown | 2 | 1 | the first FIN is passed on to the other side; baseline: the second one too |
+| close | 2 | 2 | client, backend |
+| accept4 | 1.1 | 1.1 | the client, plus the EAGAIN that ends the loop |
+| socket, connect | 1 + 1 | 1 + 1 | connection to the backend |
+| getsockopt | 1 | 1 | SO_ERROR, the result of the non-blocking connect |
+| epoll_wait | 0.5 | 0.5 | one call returns the events of several connections |
 
-Avoidable: the two DEL, because close takes the fd out of epoll by itself, and the shutdown of the backend, which is closed right after it.
+Removed:
+- The two DEL (21.7 -> 19.7): close takes the fd out of epoll by itself when no other fd points to the same socket. The worker never forks and never duplicates a connection. The DEL in `update_interest` stays, there the fd is still open and EPOLLHUP would be reported forever.
+- The last shutdown (19.7 -> 18.7): when the other direction is already done the pair closes right after, and close sends the FIN after the bytes still queued. It would send RST only with unread data, and here everything was read up to the FIN.
