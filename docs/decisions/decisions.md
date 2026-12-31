@@ -100,3 +100,15 @@ Picked:
 - log_file is opened after the admin socket, so a second master shows its error in the terminal and not in the log of the first one.
 - Rotation: only copytruncate, nobody reopens the file.
 - stdout is used only by lb --check.
+
+## 19. Timeouts and failover in the worker
+Written in D6, the numbers come from the config (decision 14).
+Picked:
+- connect() is non-blocking. The result comes with EPOLLOUT and is read with SO_ERROR. Until then the client is not read, so no byte is lost if the backend changes.
+- A refused or timed out connect goes to another backend, at most 3 tries per client, never the same backend twice. After the last one the client is closed.
+- Once a byte went to a backend there is no retry: we don't know if the request was executed.
+- One timerfd per worker and two lists, one for connect and one for idle. All the entries of a list have the same duration, so adding at the tail keeps it sorted and no heap is needed. A timerfd per connection would cost one more fd and a syscall for every read.
+- Any byte in any direction pushes the idle deadline back. The timer is only moved earlier, so sometimes the worker wakes up once for nothing.
+- Expired pairs are handled after the epoll batch, not inside it: the batch can still hold an event for the old fd.
+- passive_failures grows for a refused connect, a connect timeout and a backend that got bytes and stayed silent until the idle timeout. It does not grow for a client that stays silent, or for our own errors (no more fds or local ports). It is only a statistic, the health checker alone decides UP and DOWN (decision 5).
+- total_conns counts only connects that worked. active_conns also has the ones in progress, so leastconn sees them.
