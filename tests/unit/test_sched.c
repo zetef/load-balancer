@@ -104,8 +104,12 @@ static void test_lc(void)
     lb_backend_release(t, 2);
     for (int i = 0; i < 3; i++)
         assert(atomic_load(&t->shm->backends[i].active_conns) == 0);
-    assert(atomic_load(&t->shm->backends[0].total_conns) == 2);
     printf("ok   acquire/release pair back to 0\n");
+
+    assert(atomic_load(&t->shm->backends[0].total_conns) == 0);
+    lb_backend_connected(t, 0);
+    assert(atomic_load(&t->shm->backends[0].total_conns) == 1);
+    printf("ok   total counts only connects that worked\n");
 
     ops->destroy(st);
     free_table(t);
