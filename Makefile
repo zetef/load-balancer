@@ -1,6 +1,7 @@
 CC       := gcc
 CPPFLAGS := -Iinclude -D_GNU_SOURCE -MMD -MP $(DEFS)
-CFLAGS   := -std=c11 -Wall -Wextra -g -pthread $(SAN)
+# SAN comes last, so SAN=-O0 turns -O2 off
+CFLAGS   := -std=c11 -Wall -Wextra -O2 -g -pthread $(SAN)
 LDFLAGS  := $(SAN)
 LDLIBS   := -pthread
 BUILD    ?= build

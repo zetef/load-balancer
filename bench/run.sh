@@ -3,7 +3,7 @@
 #   bench/run.sh "label"
 # Change one variable at a time:
 #   MODE=lb|direct  WORKERS=1  BACKENDS=3  CONNS=50  ALGO=rr
-#   OPT=-O2  DEFS="-DRELAY_BUF=4096"           flags for the LB only, default: as in the Makefile
+#   OPT=-O0  DEFS="-DRELAY_BUF=4096"           flags for the LB only, default: as in the Makefile
 #   TIME=30  RUNS=3  WARM=5                    seconds, runs, warm-up
 #   HEADER=1                                   also print the table header
 # Every process has its own cores, so they don't fight for the same one.
