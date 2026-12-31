@@ -2,6 +2,7 @@
 
     bench/run.sh "label"        one table row, options in the header of the script
     bench/syscalls.sh           syscalls per request, run it right after the row it describes
+    bench/bulk.sh "label"       MB/s for a 1 GiB download, direct and through the LB, same build as the last row
 
 ## Method
 - One change per row. The LB is rebuilt with the flags of that row, the backends always with the same ones.
@@ -63,3 +64,20 @@ Old and new are started in turns (A B B A ...), one LB start per run, 1 worker, 
 | Kernel cycles per request | 194745 - 196393 | 194774 - 197365 |
 
 No measurable difference in req/s or cycles. Only 0.6% fewer kernel instructions: close still has to do the work of the DEL and of the FIN, we save just the entry into the kernel. A request opens and closes two TCP connections, and that is where the 237000 instructions go. Kept, because the code is shorter and the behavior is the same.
+
+### Relay buffer: 4, 16 or 64 KiB, and no zeroing
+One buffer per direction. Per start: 6 s of short requests, then 9 downloads of 1 GiB. Starts in turns, 2 for 4 KiB and for 64 KiB with calloc, 4 for the others. Each cell is the range over the starts, MB/s is the median of the 9 downloads. Direct: 6700 - 9000 MB/s. A compiler was running next to some of the starts.
+
+| Buffer | Allocated with | Req/s | p50 ms | p99 ms | Our cycles per request | Kernel cycles per request | LB MB/s |
+|---|---|---|---|---|---|---|---|
+| 4 KiB | calloc | 17710 - 18087 | 1.91 - 2.11 | 8 - 16 | 5500 - 6500 | 207000 - 225000 | 1667 - 1942 |
+| 16 KiB (old) | calloc | 17586 - 17889 | 1.85 - 2.07 | 12 - 16 | 6600 - 8400 | 197000 - 221000 | 2751 - 2924 |
+| 64 KiB | calloc | 16899 - 17015 | 2.21 - 2.25 | 11 - 12 | 20300 - 20700 | 225000 - 232000 | 3419 - 3492 |
+| 16 KiB | malloc | 17397 - 18420 | 1.81 - 1.95 | 13 - 16 | 4600 - 4700 | 195000 - 208000 | 2691 - 2894 |
+| 64 KiB (new) | malloc | 17447 - 17892 | 1.99 - 2.07 | 14 - 16 | 4800 - 5400 | 210000 - 231000 | 3229 - 3387 |
+
+- No zeroing, kept: calloc clears both buffers for a request of a few hundred bytes. At 64 KiB that costs 5% of the req/s and 14 MiB of memory at the peak of the short requests, 3 MiB without. `len` and `off` start at 0 and only bytes written by recv are ever sent, so the old content of the buffer never gets out.
+- 64 KiB, kept: a bigger buffer means fewer recv, send and epoll_wait calls per MiB. Downloads are 19% faster than with 16 KiB, with 4 KiB they are 37% slower.
+- What 64 KiB costs: p50 about 0.1 ms higher and 10% more kernel cycles per request, in all 4 starts. Same number of instructions, so probably cache misses, not checked. No measurable difference in req/s. Memory when 10k clients read slowly: 0.6 GiB instead of 160 MiB, double if both directions are stuck.
+- Syscalls per request do not change: 18.7 with 16 KiB, 18.8 with 64 KiB (brk).
+- NFR-9 (70% of the direct MB/s) is not met on loopback: about 45%, 38% before. Direct copies each byte twice, through the LB it is four times.
