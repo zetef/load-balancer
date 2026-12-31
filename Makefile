@@ -61,6 +61,10 @@ stub_worker: $(STUB_OBJ) $(CORE_LIB)
 log_race: $(BUILD)/tools/log_race.o
 	$(CC) $(LDFLAGS) $< $(LDLIBS) -o $@
 
+# D7: cum se imparte un port intre procese, la cerere
+herd: $(BUILD)/tools/herd.o
+	$(CC) $(LDFLAGS) $< $(LDLIBS) -o $@
+
 $(BUILD)/tests/unit/%: $(BUILD)/tests/unit/%.o $(LB_OBJ) $(CORE_LIB)
 	$(CC) $(LDFLAGS) $< $(LB_OBJ) $(CORE_LIB) $(LDLIBS) -o $@
 
@@ -81,7 +85,7 @@ tsan:
 	$(MAKE) BUILD=build-tsan SAN="-fsanitize=thread" test
 
 clean:
-	rm -rf build build-asan build-tsan build-debug lb lb_worker lbctl stub_worker log_race
+	rm -rf build build-asan build-tsan build-debug lb lb_worker lbctl stub_worker log_race herd
 
 -include $(CORE_OBJ:.o=.d) $(LB_OBJ:.o=.d) $(MAIN_OBJ:.o=.d) $(WK_OBJ:.o=.d) $(LBCTL_OBJ:.o=.d) $(STUB_OBJ:.o=.d) \
          $(TEST_BIN:=.d) $(BACKEND_BIN:=.d)
