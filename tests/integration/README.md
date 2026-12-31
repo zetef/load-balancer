@@ -63,13 +63,14 @@ during the whole test.
 | iphash | FR-3 | 10 requests from each of 3 clients | one backend per client; two clients may share one |
 | fault_refused | FR-4 FR-5 NFR-5 | loop; kill the backend process of web2, then start it again | DOWN and UP within the bounds, `fails` of web2 grew, no attempt on it once DOWN, 0 failed requests |
 | fault_stopped | FR-4 FR-5 NFR-5 | loop; `docker stop` web2, then start it again | DOWN within the bound, 0 failed requests, slowest request within one connect timeout |
-| fault_paused | FR-5 | `docker pause` web2, 6 requests | web2 **stays UP**: the kernel still completes the handshake. `todo`: idle timeout closes the hung clients and counts them (D6) |
+| fault_paused | FR-5 | `docker pause` web2, 6 requests | web2 **stays UP**: the kernel still completes the handshake. The idle timeout closes the hung clients and `fails` of web2 grew |
 | all_down | FR-5 | kill all 3 backends, 5 requests, start them again | client closed after at most 3 connect attempts, LB still works |
 | admin | FR-6 | disable web1; kill it while disabled; enable; start it | stats add up to 30, 0 requests on disabled web1, enable shows DOWN and not UP, exit code 1 for an unknown name |
 | drain | FR-6 | request of 2.5 s open on web1, `drain web1` | it completes, 10 new ones go elsewhere, active goes 1 -> 0 |
 | reload | FR-7 | add web4 + SIGHUP, remove web1 + `lbctl reload` | web4 gets traffic, web1 none, same master and worker pids |
 | reload_bad | FR-7 FR-10 | unknown directive in the config, SIGHUP and `lbctl reload` | ERROR with `file:line`, generation unchanged, traffic goes on |
 | respawn | FR-8 NFR-6 | loop; `kill -9` worker 0 | new pid within 2 s, at most 1 failed request, 0 after the respawn |
+| worker_term | FR-9 | 4 workers, 60 clients in parallel; `kill -TERM` each worker in turn | every worker drains and comes back; at most 1% of the requests fail, only by a reset (curl codes 7, 55, 56), never closed without an answer |
 | crash_open | FR-8 NFR-2 | request open; `kill -9` its worker | the client sees the close. `todo`: `active_conns` of the backend goes back to 0 |
 | robust_mutex | NFR-2 | `stub_worker --lock-and-die`, `lbctl reload` | reload works, one EOWNERDEAD warning, table intact |
 | stop_graceful | FR-9 | request of 2 s open, SIGTERM | it completes, new ones are refused, exit code 0, shm region removed |
