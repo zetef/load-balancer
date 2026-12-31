@@ -50,6 +50,23 @@ Removed:
 - The two DEL (21.7 -> 19.7): close takes the fd out of epoll by itself when no other fd points to the same socket. The worker never forks and never duplicates a connection. The DEL in `update_interest` stays, there the fd is still open and EPOLLHUP would be reported forever.
 - The last shutdown (19.7 -> 18.7): when the other direction is already done the pair closes right after, and close sends the FIN after the bytes still queued. It would send RST only with unread data, and here everything was read up to the FIN.
 
+## Profile
+One worker at 50 connections, 18970 req/s, `perf stat -p <worker>` for 4 s, `perf record` for 3 s and `ss` after the run. Measured on 0474d1c, after the optimizations below.
+
+| What | Value | Why |
+|---|---|---|
+| CPU used | 70% of a core | the rest is waiting in epoll_wait |
+| Kernel / our code | 98.4% / 1.6% of the cycles | our code makes the calls and picks the backend, the TCP work is in the kernel |
+| Cycles per request | 193000 kernel, 3100 ours | two TCP connections opened and closed |
+| Context switches | 1845 per second, 0.1 per request | 90% voluntary: epoll_wait has nothing to give |
+| Page faults | 0.14 per request | the heap grows and shrinks (brk) |
+| TIME_WAIT after the run | 56800 | see below |
+
+- About 26% of the worker's CPU is the firewall of the laptop: nf_tables 19%, nf_conntrack 5%, nf_nat 2%. firewalld and Docker put rules there, and every packet on loopback goes through them. It slows the direct runs too. In the lab the traffic goes through a Docker network, so measure it again there.
+- TIME_WAIT stays for 60 s on the side that closes first. The backend closes after every answer, so 42000 are on the backends. The other 14700 are between wrk and the LB, almost all on wrk: it has the whole body and closes before our FIN.
+- About 14100 per destination (18080, 19001, 19002, 19003) is half of the 28232 ephemeral ports: connect tries the ports of one parity first.
+- TIME_WAIT blocks a port only on the side that called connect. Towards the backends it is on the backend, so the LB can use its port again at once. Towards the LB it is on wrk, which reuses its ports (`tcp_tw_reuse` = 2, loopback only): `TcpExtTWRecycled` went up by 113000 for the 168000 connections of one run. If the LB closed first, without reuse, it could open only 28232 / 60 s = 470 new connections per second to each backend.
+
 ## Optimizations
 Old and new are started in turns (A B B A ...), one LB start per run, 1 worker, 50 connections, 3 backends. Compare only inside this table, the baseline is from another hour.
 
