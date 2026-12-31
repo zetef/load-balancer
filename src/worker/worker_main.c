@@ -74,7 +74,7 @@ int main(int argc, char **argv)
         || w.connectq.ms == 0 || w.idleq.ms == 0)
         return usage(argv[0]);
 
-    char role[16];
+    char role[20];
     snprintf(role, sizeof role, "worker%d", w.idx);
     lb_log_init(level, role);
 
