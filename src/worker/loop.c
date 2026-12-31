@@ -109,6 +109,8 @@ static int on_signal(int ep, int lfd, struct lb_worker *w)
     while (read(w->sfd, &si, sizeof si) == (ssize_t)sizeof si) {
         if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT)
             start = 1;
+        else
+            lb_log(LB_LOG_INFO, "SIGHUP ignored, the reload comes through shm");
     }
     if (start) {
         epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL);

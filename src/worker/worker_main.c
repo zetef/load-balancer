@@ -69,6 +69,7 @@ int main(int argc, char **argv)
     sigemptyset(&mask);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGHUP);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) == -1) {
         lb_log(LB_LOG_ERROR, "sigprocmask: %s", strerror(errno));
         return 1;
