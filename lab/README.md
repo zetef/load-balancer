@@ -74,7 +74,7 @@ From the environment of `docker compose up`:
 | `LB_CPUS` | 0 | CPU limit of the LB container, 0 = none |
 | `LB_CPUSET`, `WEB_CPUSET`, `LOAD_CPUSET` | all | cores for the LB, the backends, loadgen |
 | `LB_NOFILE` | 65536 | open files per process |
-| `LB_SOMAXCONN` | 4096 | limit for the listen backlog, the worker asks for 511 |
+| `LB_SOMAXCONN` | 4096 | limit for the listen backlog, the worker asks for 4096 |
 | `LAB_CONF` | `./` | directory with `lb.conf`; start it with `./` or `../` |
 
 ## Results, 2026-12-31
@@ -164,7 +164,7 @@ The LB starts with `LB_NOFILE=256`. All clients connect at once and every backen
 |---|---|---|---|---|
 | 17 | 16 | +249 | 100 | 5.8 |
 
-- The worker asks for 511, the kernel takes the smaller of 511 and `somaxconn`. Send-Q is the limit, Recv-Q the connections nobody accepted yet. The kernel refuses when there are more than 16, so 17 get in. In 1 of 8 more bursts it was 18: the check and the add are not one atomic step, and two handshakes can end at the same time.
+- The worker asks for 4096, the kernel takes the smaller of 4096 and `somaxconn`. Send-Q is the limit, Recv-Q the connections nobody accepted yet. The kernel refuses when there are more than 16, so 17 get in. In 1 of 8 more bursts it was 18: the check and the add are not one atomic step, and two handshakes can end at the same time.
 - Nobody gets an error. The SYN of the other 83 is dropped and the client sends it again every second (`tcp_syn_linear_timeouts` = 4, older kernels wait 1, 3, 7 s). 249 is 83 x 3, the tries until the counter was read; the other run had 332, 83 x 4. They connect after 4 s, or 5 s if all of them trying at once filled the 17 places again. So a full backlog looks like a slow LB, not like a broken one.
 
 #### TIME_WAIT

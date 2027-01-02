@@ -17,7 +17,7 @@
 #include "net.h"
 #include "worker.h"
 
-#define BACKLOG 511
+#define BACKLOG 4096     /* the kernel lowers it to somaxconn */
 
 static int usage(const char *prog)
 {
