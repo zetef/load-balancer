@@ -13,6 +13,7 @@ docker compose down
 ./run.sh                    # experiments 1-2: rr with a stopped backend, leastconn
 experiments/iphash.sh       # experiment 3
 experiments/faults.sh       # experiment 4: web2 killed, stopped, paused
+experiments/limits.sh       # OS limits: open files, backlog, TIME_WAIT
 ```
 
 The scripts start the lab themselves and take it down at the end. The pass/fail tests are in
@@ -134,3 +135,46 @@ UP is counted from the command that brings web2 back, so the start of the contai
 - web1 saw 151 new connections, all from 172.28.0.10. The LB opens its own connection, so a backend never sees the address of a client.
 
 The same faults as pass/fail tests: `fault_refused`, `fault_stopped`, `fault_paused` in `tests/integration`, 3 runs each on the same code, all ok, 0 failed requests in the first two.
+
+### 5. OS limits, `experiments/limits.sh`
+2027-01-02, LB code of 4bbe3d4, 1 worker. Two runs gave the same picture, the numbers are from the second.
+
+#### Open files
+The LB starts with `LB_NOFILE=256`. All clients connect at once and every backend needs 150 ms per answer. In rows 2 and 3 `prlimit` lowers the limit of the running worker, then puts it back after 4 s.
+
+| Limit | Clients | Files open after 1 s | Waiting in the backlog | Answered | Slowest s | Worker log |
+|---|---|---|---|---|---|---|
+| 256, from the start | 300 | 247 | 162 | 300 | 14.9 | 9 x `the fd limit: accept paused` |
+| 27, on the running worker | 100 | 21 | 75 | 100 | 5.1 | 41 x `accept4: Too many open files` |
+| 28, on the running worker | 100 | 7 | 0 | 10 | 0.6 | 90 x `connect webN: Too many open files` |
+
+- A connection needs 2 files, one for the client and one for the backend. The idle worker has 7 open. At start it reads its limit and takes at most (256 - 16) / 2 = 120 connections, so 7 + 240 = 247 files. It never gets EMFILE: at 120 it stops accepting and the other clients wait in the kernel.
+- With 27 there is room for 10 connections and nothing is left, so `accept4` fails. The listener stays readable and epoll would report it forever. The worker does not accept for 100 ms (21 files and not 27: some connections just ended in such a pause), hence about 10 log lines per second and 0% CPU in the 3 s measured. Nobody is lost.
+- With 28 one file is left. `accept4` takes it and the socket for the backend fails, so the client is closed without an answer, then the next one. 90 of 100 are lost in under a second. The 16 files kept at start are there so that this does not happen.
+- EMFILE is our problem, not the backend's: `passive_failures` stays the same. The same worker answers again after the limit goes back up.
+
+#### Listen backlog
+`LB_SOMAXCONN=16`, the worker is stopped with `kill -STOP` for about 3 s, 100 clients connect at once.
+
+| `ss -ltn` Recv-Q | Send-Q | `TcpExtListenOverflows` | Answered | Slowest s |
+|---|---|---|---|---|
+| 17 | 16 | +249 | 100 | 5.8 |
+
+- The worker asks for 511, the kernel takes the smaller of 511 and `somaxconn`. Send-Q is the limit, Recv-Q the connections nobody accepted yet. The kernel refuses when there are more than 16, so 17 get in. In 1 of 8 more bursts it was 18: the check and the add are not one atomic step, and two handshakes can end at the same time.
+- Nobody gets an error. The SYN of the other 83 is dropped and the client sends it again every second (`tcp_syn_linear_timeouts` = 4, older kernels wait 1, 3, 7 s). 249 is 83 x 3, the tries until the counter was read; the other run had 332, 83 x 4. They connect after 4 s, or 5 s if all of them trying at once filled the 17 places again. So a full backlog looks like a slow LB, not like a broken one.
+
+#### TIME_WAIT
+`wrk` with 50 connections for 5 s, 173372 requests, each with a new connection on both sides of the LB. Counted right after.
+
+| Where | Connection | TIME_WAIT |
+|---|---|---|
+| loadgen | wrk -> LB | 30756 |
+| lb | wrk -> LB | 1386 |
+| lb | LB -> backends | 20 |
+| web1, web2, web3 | LB -> backends | 13967, 13967, 13972 |
+
+- TIME_WAIT stays on the side that closes first. The backend closes after its answer, and wrk usually closes before our FIN gets to it. The LB is almost never first. The health checks are: the master connects and closes, 3 times per second.
+- The numbers stop at half of the port range, because `connect` takes the even ports first: all ports in the two lists are even. The LB has 28232 ports, so 14116 even ones for each backend, and wrk has 31988. After that the ports are used again, in two different ways:
+  - LB -> backends: the TIME_WAIT is on the backend, so the port is free on the LB. The kernel of the backend accepts the new SYN over the old entry.
+  - wrk -> LB: the TIME_WAIT is on loadgen, the side that connects. It can take the port again after 1 s only because `compose.yaml` sets `tcp_tw_reuse` to 1.
+- If the LB closed first it would run out of ports, see Profile in [bench/README.md](../bench/README.md).
