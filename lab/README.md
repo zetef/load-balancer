@@ -14,6 +14,8 @@ docker compose down
 experiments/iphash.sh       # experiment 3
 experiments/faults.sh       # experiment 4: web2 killed, stopped, paused
 experiments/limits.sh       # OS limits: open files, backlog, TIME_WAIT
+experiments/capacity.sh workers    # experiment 5: 1, 2, 4 workers, 7 min on a quiet laptop
+experiments/capacity.sh sources    # experiment 5: 1, 2, 4 loadgens, 5 min
 ```
 
 The scripts start the lab themselves and take it down at the end. The pass/fail tests are in
@@ -68,7 +70,7 @@ From the environment of `docker compose up`:
 |---|---|---|
 | `WEB1_DELAY`, `WEB2_DELAY`, `WEB3_DELAY` | 0 | ms the backend waits before it answers |
 | `LB_CPUS` | 0 | CPU limit of the LB container, 0 = none |
-| `LB_CPUSET` | all | cores the LB may use |
+| `LB_CPUSET`, `WEB_CPUSET`, `LOAD_CPUSET` | all | cores for the LB, the backends, loadgen |
 | `LB_NOFILE` | 65536 | open files per process |
 | `LB_SOMAXCONN` | 4096 | limit for the listen backlog, the worker asks for 511 |
 | `LAB_CONF` | `./` | directory with `lb.conf`; start it with `./` or `../` |
@@ -178,3 +180,39 @@ The LB starts with `LB_NOFILE=256`. All clients connect at once and every backen
   - LB -> backends: the TIME_WAIT is on the backend, so the port is free on the LB. The kernel of the backend accepts the new SYN over the old entry.
   - wrk -> LB: the TIME_WAIT is on loadgen, the side that connects. It can take the port again after 1 s only because `compose.yaml` sets `tcp_tw_reuse` to 1.
 - If the LB closed first it would run out of ports, see Profile in [bench/README.md](../bench/README.md).
+
+### 6. Capacity, `experiments/capacity.sh`
+2027-01-02, LB code of 135d7df. Every row is the run with the middle req/s of 3, 30 s each, one after another on a quiet laptop, with an LB restart before each run (`sources`: before each round of 1, 2, 4). The LB has 4 CPUs (cores 0-3), the backends cores 4-5, loadgen cores 6-9. 100% is one CPU. A request is a new connection on both sides. TIME_WAIT (`ss -s` right after the load, on the first loadgen) comes from one more run of 30 s per row, which gave the same picture: 1.79x and 2.91x for the workers, 1.23x for 4 loadgens.
+
+No errors, full backlogs or failed connects in any of these 28 runs, and no WARN or ERROR in the LB log.
+
+#### More workers
+200 connections, 12 backends (4 processes in each web container).
+
+| Workers | Loadgens x connections | Req/s | min - max | Against 1 worker | p50 ms | p99 ms | LB CPU % | Backends CPU % | loadgen CPU % | TIME_WAIT lb | TIME_WAIT loadgen |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 x 200 | 23351 | 23235 - 23580 | 1.00x | 8.26 | 9.92 | 105 | 48 | 84 | 431 | 31794 |
+| 2 | 1 x 200 | 43276 | 42660 - 43345 | 1.85x | 3.90 | 6.81 | 193 | 92 | 301 | 1769 | 31412 |
+| 4 | 1 x 200 | 72119 | 71751 - 72194 | 3.09x | 2.02 | 5.59 | 317 | 143 | 350 | 5381 | 30111 |
+| 4 | 2 x 100 | 75781 | 75453 - 75868 | 3.25x | 2.32 | 5.74 | 343 | 150 | 475 | 7077 | 31362 |
+
+NFR-3 asks for 1.6x with 2 workers and 2.5x with 4: met.
+
+- One and two workers fill their cores. Four use 3.2 of 4, so the LB is not the only limit there. A second loadgen gives 5% more, so part of it was wrk.
+- p50 is mostly waiting in line: 200 connections / 23351 per second = 8.6 ms. More workers empty the line faster.
+- The number of backends matters. A test backend serves one client at a time and its backlog holds 65 others, so 3 backends have room for about 200 connections. In an earlier 5 s trial with 4 workers, 3 backends gave a p99 of 455 ms and 12 gave 6 ms, at the same 66000 req/s. The full backlog is the likely cause, that trial did not count overflows.
+- loadgen has nearly all of its 31988 ports in TIME_WAIT after every run. The load goes on because a port can be used again after 1 s (`tcp_tw_reuse`, section 5).
+
+#### More client machines
+2 workers, 6 backends, 50 connections from each loadgen.
+
+| Loadgens | Req/s, all together | min - max | Against 1 loadgen | p50 ms | worst p99 ms | LB CPU % | loadgen CPU % | TIME_WAIT lb | TIME_WAIT loadgen |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 35878 | 35192 - 36485 | 1.00x | 1.38 | 2.16 | 153 | 134 | 2110 | 30639 |
+| 2 | 46121 | 45748 - 46345 | 1.29x | 2.07 | 3.42 | 198 | 178 | 2185 | 31548 |
+| 4 | 44248 | 43694 - 44381 | 1.23x | 4.42 | 6.63 | 199 | 208 | 2411 | 31607 |
+
+NFR-4 asks that the total does not drop from 1 to 4 loadgens: met.
+
+- One loadgen does not fill the 2 workers, two do. From there more clients only wait longer: p50 doubles and the total loses 4%.
+- The next limit is conntrack, the table in which the firewall keeps every connection, closed ones too for a while. It has room for 262144. The LB container had 212653 = 4 loadgens x 31988 ports + 6 backends x 14116 ports, plus a few. 12 backends and 4 loadgens would need about 297000, so new connections could be dropped (calculated, not tested). That is why this test has 6.
