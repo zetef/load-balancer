@@ -16,7 +16,7 @@ experiments/faults.sh       # experiment 4: web2 killed, stopped, paused
 experiments/limits.sh       # OS limits: open files, backlog, TIME_WAIT
 experiments/capacity.sh workers    # experiment 5: 1, 2, 4 workers, 7 min on a quiet laptop
 experiments/capacity.sh sources    # experiment 5: 1, 2, 4 loadgens, 5 min
-experiments/capacity.sh clients    # experiment 5: 1000 connections and a slow client, 3 min
+experiments/capacity.sh clients    # experiment 5: 1000 connections and a slow client, 2 min
 experiments/capacity.sh latency    # experiment 5: through the LB against direct, 7 min
 ```
 
@@ -218,3 +218,23 @@ NFR-4 asks that the total does not drop from 1 to 4 loadgens: met.
 
 - One loadgen does not fill the 2 workers, two do. From there more clients only wait longer: p50 doubles and the total loses 4%.
 - The next limit is conntrack, the table in which the firewall keeps every connection, closed ones too for a while. It has room for 262144. The LB container had 212653 = 4 loadgens x 31988 ports + 6 backends x 14116 ports, plus a few. 12 backends and 4 loadgens would need about 297000, so new connections could be dropped (calculated, not tested). That is why this test has 6.
+
+#### 1000 connections and a slow client
+LB code of 55b3bd9, 3 runs of 30 s. 1 worker, `LB_NOFILE=4096`, `wrk -t4 -c1000`. Next to it, one client sends a byte per second of its request for the whole run, and a new `curl` starts every 100 ms. 18 backends, 2 of them drained: a test backend serves one client at a time, so the one that has the slow client takes no others, and 17 would not fit in conntrack.
+
+| Connections | Req/s | min - max | p50 ms | p99 ms | LB CPU % | Errors | Overflows | Failed connects | Conntrack |
+|---|---|---|---|---|---|---|---|---|---|
+| 1000 | 19583 | 19147 - 20317 | 49.89 | 59.63 | 113 | 0 | 0 | 0 | 249351 |
+
+| Run | curls | Failed | p50 ms | Slowest ms | Over 100 ms | Slow client: bytes, answer |
+|---|---|---|---|---|---|---|
+| 1 | 299 | 0 | 40.5 | 61.3 | 0 | 35, `backend 1` |
+| 2 | 299 | 0 | 43.2 | 66.9 | 0 | 35, `backend 1` |
+| 3 | 298 | 0 | 40.1 | 57.0 | 0 | 34, `backend 1` |
+
+NFR-1 asks for 0 errors with 1000 connections on 1 worker, and a `curl` under 100 ms next to a slow client: met.
+
+- The slow client costs the worker one wakeup per second. It stays connected for the whole run and gets its answer when its request ends.
+- The 40 ms of a `curl` are waiting in line, not the slow client: 1000 connections / 19583 per second = 51 ms for wrk.
+- The backlog had to grow from 511 to 4096 for this. In short trials with 511 only about 510 connections were served at a time. The SYN of the others was dropped and sent again after 1 s, and one `curl` took 1052 ms. wrk does not show it: its latency does not count the wait for connect.
+- Conntrack is the next limit, 249351 of 262144.
