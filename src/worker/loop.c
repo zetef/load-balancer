@@ -105,8 +105,9 @@ static int64_t now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* SIGTERM/SIGINT: stop accepting, let the open pairs finish. 1 = drain started */
-static int on_signal(int ep, int lfd, struct lb_worker *w)
+/* SIGTERM/SIGINT: stop accepting, let the open pairs finish. 1 = drain started
+ * Read even while draining: unread, epoll would report it forever. */
+static int on_signal(int ep, int lfd, struct lb_worker *w, int draining)
 {
     struct signalfd_siginfo si;
     int start = 0;
@@ -116,12 +117,12 @@ static int on_signal(int ep, int lfd, struct lb_worker *w)
         else
             lb_log(LB_LOG_INFO, "SIGHUP ignored, the reload comes through shm");
     }
-    if (start) {
-        epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL);
-        close(lfd);
-        lb_log(LB_LOG_INFO, "draining %d connections", lb_relay_live());
-    }
-    return start;
+    if (!start || draining)
+        return 0;
+    epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL);
+    close(lfd);
+    lb_log(LB_LOG_INFO, "draining %d connections", lb_relay_live());
+    return 1;
 }
 
 /* 8 bytes = number of expirations; unread, epoll would report it forever */
@@ -214,7 +215,7 @@ int lb_loop_run(int lfd, struct lb_worker *w)
                 if (drain_end < 0)
                     accept_all(ep, lfd, w);
             } else if (evs[i].data.ptr == &signal_tag) {
-                if (drain_end < 0 && on_signal(ep, lfd, w))
+                if (on_signal(ep, lfd, w, drain_end >= 0))
                     drain_end = now_ms() + LB_DRAIN_MS;
             } else if (evs[i].data.ptr == &timer_tag) {
                 on_timer(w);
