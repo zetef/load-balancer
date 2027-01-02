@@ -4,10 +4,12 @@
 #   experiments/capacity.sh sources     1, 2, 4 loadgens with 50 each, 2 workers, 6 backends (NFR-4)
 #   experiments/capacity.sh clients     1000 connections and a slow client, 1 worker (NFR-1)
 #   experiments/capacity.sh latency     through the LB against direct to web1, 1 worker, 3 backends (NFR-8)
-# TIME=30 RUNS=3: seconds and runs of a row. Every run stays in build/lab/.
+#   experiments/capacity.sh bulk        one download of MIB=100, direct and through the LB, 1 worker (NFR-9)
+# TIME=30 RUNS=3 (bulk 5): seconds and runs of a row. Every run stays in build/lab/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PART=${1:-} TIME=${TIME:-30} RUNS=${RUNS:-3}
+PART=${1:-} TIME=${TIME:-30}
+RUNS=${RUNS:-$([ "$PART" = bulk ] && echo 5 || echo 3)}
 OUT=../build/lab
 LB=172.28.0.10:8080
 URL=http://$LB/
@@ -25,6 +27,7 @@ conf() {        # workers, backends per web
     for w in 1 2 3; do
         for p in $(seq "$2"); do echo "backend web$w-$p 172.28.0.1$w:$((8999 + p))"; done
     done
+    [ "$PART" != bulk ] || echo "backend big 172.28.0.14:9000"
     echo "health 1000 300 2 2"
     echo "timeout connect 500"
     echo "timeout idle 30000"
@@ -46,7 +49,7 @@ restart_lb() {  # workers
     conf "$1" "$PER_WEB" > "$OUT/lb.conf"
     docker compose restart -t 2 lb > /dev/null 2>&1
     for _ in $(seq 50); do
-        [ "$(on lb lbctl -r show backends 2> /dev/null | grep -c ' state=UP ')" = $((3 * PER_WEB)) ] && return
+        [ "$(on lb lbctl -r show backends 2> /dev/null | grep -c ' state=UP ')" = "$(grep -c ^backend "$OUT/lb.conf")" ] && return
         sleep 0.2
     done
     die "the backends are not UP"
@@ -159,6 +162,15 @@ curl_row() {    # the curls started while wrk was measured
         "$OUT/clients.during.$ROUND"
 }
 
+### bulk
+get() {         # url: MB/s of one download, checks the size too
+    local out
+    out=$(on --index 1 loadgen curl -sf -o /dev/null -w '%{size_download} %{speed_download}' "$1") || die "curl $1 failed"
+    [ "${out% *}" = $((MIB << 20)) ] || die "short body: $out"
+    awk -v b="${out#* }" 'BEGIN { printf "%.0f\n", b / 1e6 }'
+}
+spread() { sort -n "$1" | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] " | " v[1] " - " v[NR] }'; }
+
 trap 'docker compose down -t 2 > /dev/null 2>&1' EXIT
 case $PART in
 workers)
@@ -233,10 +245,26 @@ latency)
         done
     done
     ;;
+bulk)
+    export COMPOSE_PROFILES=bulk MIB=${MIB:-100}
+    start 0
+    restart_lb 1
+    get http://172.28.0.14:9000/ > "$OUT/warm"
+    get "$URL" >> "$OUT/warm"
+    for ROUND in $(seq "$RUNS"); do
+        get http://172.28.0.14:9000/ >> "$OUT/bulk.direct"
+        get "$URL" >> "$OUT/bulk.lb"
+    done
+    echo "| $MIB MiB, $RUNS runs | MB/s | min - max |"
+    echo "|---|---|---|"
+    echo "| direct | $(spread "$OUT/bulk.direct") |"
+    echo "| LB | $(spread "$OUT/bulk.lb") |"
+    verdict "NFR-9, LB in % of direct" "$(spread "$OUT/bulk.lb" | awk -v d="$(spread "$OUT/bulk.direct" | cut -d' ' -f1)" '{ printf "%.0f", 100 * $1 / d }')" 70
+    ;;
 *)
-    sed -n '2,7p' experiments/capacity.sh >&2
+    sed -n '2,8p' experiments/capacity.sh >&2
     exit 2
     ;;
 esac
-grep -h 'Socket errors' "$OUT/$PART".*.[0-9].[0-9] || echo "no socket errors"
+[ "$PART" = bulk ] || grep -h 'Socket errors' "$OUT/$PART".*.[0-9].[0-9] || echo "no socket errors"
 docker compose logs --no-log-prefix lb | awk -v t="$SINCE" '$1 >= t && / (WARN|ERROR) /' | cut -d' ' -f2- | sort | uniq -c | sort -rn | head -5

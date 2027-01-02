@@ -52,6 +52,19 @@ services:
       lab:
         ipv4_address: 172.28.0.13
 
+  # one big file (NFR-9), only with COMPOSE_PROFILES=bulk
+  big:
+    image: python:3.12-alpine
+    profiles: [bulk]
+    init: true
+    command: ["python3", "/source.py", "9000", "${MIB:-100}", "0.0.0.0"]
+    volumes:
+      - ../bench/source.py:/source.py:ro
+    cpuset: ${WEB_CPUSET:-}
+    networks:
+      lab:
+        ipv4_address: 172.28.0.14
+
   client1:
     <<: *lab
     command: ["sleep", "infinity"]
