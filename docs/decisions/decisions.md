@@ -100,3 +100,30 @@ Picked:
 - log_file is opened after the admin socket, so a second master shows its error in the terminal and not in the log of the first one.
 - Rotation: only copytruncate, nobody reopens the file.
 - stdout is used only by lb --check.
+
+## 19. Timeouts and failover in the worker
+Written in D6, the numbers come from the config (decision 14).
+Picked:
+- connect() is non-blocking. The result comes with EPOLLOUT and is read with SO_ERROR. Until then the client is not read, so no byte is lost if the backend changes.
+- A refused or timed out connect goes to another backend, at most 3 tries per client, never the same backend twice. After the last one the client is closed.
+- Once a byte went to a backend there is no retry: we don't know if the request was executed.
+- One timerfd per worker and two lists, one for connect and one for idle. All the entries of a list have the same duration, so adding at the tail keeps it sorted and no heap is needed. A timerfd per connection would cost one more fd and a syscall for every read.
+- Any byte in any direction pushes the idle deadline back. The timer is only moved earlier, so sometimes the worker wakes up once for nothing.
+- Expired pairs are handled after the epoll batch, not inside it: the batch can still hold an event for the old fd.
+- passive_failures grows for a refused connect, a connect timeout and a backend that got bytes and stayed silent until the idle timeout. It does not grow for a client that stays silent, or for our own errors (no more fds or local ports). It is only a statistic, the health checker alone decides UP and DOWN (decision 5).
+- total_conns counts only connects that worked. active_conns also has the ones in progress, so leastconn sees them.
+
+## 20. Sharing the port between workers
+Measured with `make herd && ./herd shared|exclusive|reuseport`: 4 processes, 1000 connections one after another, 5 runs.
+
+| Listening socket | Accepts that got EAGAIN | Connections per process |
+|---|---|---|
+| one, inherited through fork | 992-1744 | uneven, 505-880 for the busiest |
+| one, with EPOLLEXCLUSIVE | 0 | 999-1000 for one process |
+| one per process, SO_REUSEPORT | 0 | 227-270 each |
+
+Picked:
+- SO_REUSEPORT, one socket per worker. Nobody wakes up for nothing and the kernel spreads the connections by a hash of the addresses and ports.
+- EPOLLEXCLUSIVE also removes the useless wake-ups, but at low traffic the same process is always the one woken.
+- The hash does not know which worker is busy. A connection waits in the queue of its worker even if another one is free.
+- When a worker drains, the connections still in its accept queue get a reset. With 48 clients all the time and 33 SIGTERMs: 34 resets, all in the first 0.5 ms, next to 1.9 million answered requests. We accept this. net.ipv4.tcp_migrate_req=1 (Linux 5.14) would move them to another worker, but it is a setting of the machine, not of the program.

@@ -129,7 +129,7 @@ test_fault_stopped() {
     assert_le "slowest request" "$LOOP_MAX" $((CONNECT + MARGIN))
 }
 
-def fault_paused "FR-5" "container paused: health check keeps it UP; idle timeout closes the client (needs D6)"
+def fault_paused "FR-5" "container paused: health check keeps it UP; idle timeout closes the client"
 test_fault_paused() {
     local t0 out hung fails
     IDLE=2000
@@ -149,9 +149,8 @@ test_fault_paused() {
     fails=$(stat_of web2 fails)
     rec hung "$hung"
     rec passive_failures "$fails"
-    if [ "$hung" -gt 0 ] || [ "$fails" -eq 0 ]; then
-        todo "idle timeout not in the worker yet (D6): $hung clients left hanging"
-    fi
+    assert_eq "clients left hanging" "$hung" 0
+    assert_ge "passive failures of web2" "$fails" 1
     docker unpause "${CID[web2]}" > /dev/null
     out=$(hits client1 9)
     assert_ge "web2 serves again" "$(count "$out" 2)" 1
@@ -231,6 +230,29 @@ test_drain() {
     wait_for 2000 "active 0" is_field web1 active 0
 }
 
+def disable "FR-6" "open request on disabled web1 is cut within a second, the others go on"
+test_disable() {
+    local out t0
+    DELAY[1]=4000
+    setup
+    ctl disable web2 > /dev/null
+    ctl disable web3 > /dev/null
+    slow_start client1
+    wait_for 2000 "request open on web1" is_field web1 active 1
+    ctl enable web2 > /dev/null
+    ctl enable web3 > /dev/null
+    t0=$(now_ms)
+    ctl disable web1 > /dev/null
+    wait_for 2000 "active 0" is_field web1 active 0
+    rec cut_ms $(($(now_ms) - t0))
+    assert_le "time to cut" $(($(now_ms) - t0)) $((500 + MARGIN))
+    slow_wait
+    assert_eq "curl exit code of the cut request (52: no answer)" "$SLOW_RC" 52
+    out=$(hits client2 10)
+    assert_eq "answers" "$(lines "$out")" 10
+    assert_eq "new requests on web1" "$(count "$out" 1)" 0
+}
+
 def reload "FR-7" "SIGHUP adds web4, lbctl reload removes web1; same master and workers"
 test_reload() {
     local out started pids
@@ -297,6 +319,42 @@ test_respawn() {
     rec failed "$LOOP_FAILED"
     assert_le "failed requests" "$LOOP_FAILED" 1
     assert_eq "failed after respawn" "$(loop_failed_after $(($(iso_ms "$t0") + ms)))" 0
+}
+
+def worker_term "FR-9" "SIGTERM on each of 4 workers under load: all of them drain, at most 1% of the requests cut"
+test_worker_term() {
+    local c i t0 all failed pids=()
+    WORKERS=4 RESTARTS=4
+    setup
+    for c in client1 client2 client3; do
+        in_c "$c" rm -f /tmp/stop
+        in_c "$c" sh -c "for i in \$(seq 20); do
+            while [ ! -e /tmp/stop ]; do
+                curl -s -m 10 -o /dev/null -w '%{exitcode}\n' $URL
+            done & done; wait" > "$WORK/term.$c" &
+        pids+=($!)
+    done
+    for i in 0 1 2 3; do
+        sleep 0.5       # trafic pe toti 4 intre doua semnale
+        t0=$(iso)
+        in_c lb kill -TERM "$(worker "$i" pid)"
+        wait_for 7000 "worker $i drained" logged "$t0" "worker$i.* drained, exiting"
+        wait_for 3000 "worker $i listening again" logged "$t0" "worker$i.* listening on"
+    done
+    for c in client1 client2 client3; do
+        in_c "$c" touch /tmp/stop
+    done
+    for i in "${pids[@]}"; do
+        wait "$i"
+    done
+    all=$(cat "$WORK"/term.* | wc -l)
+    failed=$(cat "$WORK"/term.* | awk '$1 != 0 { n++ } END { print n + 0 }')
+    rec requests "$all"
+    rec failed "$failed"
+    # reset la connect, send sau recv: socketul inchis; 52 (inchis fara raspuns) sau 28 ar fi un bug
+    assert_eq "other curl codes" "$(cat "$WORK"/term.* | awk '!/^(0|7|55|56)$/' | sort -u | paste -sd,)" ""
+    assert_ge "requests" "$all" 500
+    assert_le "failed requests" $((failed * 100)) "$all"
 }
 
 def crash_open "FR-8 NFR-2" "kill -9 on a worker with an open request: active_conns back to 0 (contract decision)"

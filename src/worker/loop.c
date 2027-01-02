@@ -5,7 +5,7 @@
  * wakeups is small next to the bug risk of edge-triggered; ET can be
  * measured in D8 if the benchmarks ask for it.
  *
- * epoll_data.ptr is &listener_tag, &signal_tag, a struct lb_conn * (echo)
+ * epoll_data.ptr is &listener_tag, &signal_tag, &timer_tag, a struct lb_conn * (echo)
  * or a struct lb_endpoint * (relay).
  */
 #include "lb_loop.h"
@@ -17,6 +17,7 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,9 +28,11 @@
 #include "worker.h"
 
 #define MAX_EVENTS 64
+#define ACCEPT_PAUSE_MS 100
 
 static char listener_tag;   /* only its address matters */
 static char signal_tag;
+static char timer_tag;
 
 static void close_conn(int ep, struct lb_conn *c)
 {
@@ -39,10 +42,10 @@ static void close_conn(int ep, struct lb_conn *c)
     lb_conn_free(c);
 }
 
-/* Accept every pending connection (until EAGAIN) and register it. */
+/* Accept every pending connection (until EAGAIN or the limit) and register it. */
 static void accept_all(int ep, int lfd, struct lb_worker *w)
 {
-    for (;;) {
+    while (w == NULL || lb_relay_live() < w->max_pairs) {
         struct sockaddr_in client;
         socklen_t len = sizeof client;
         int cfd = accept4(lfd, (struct sockaddr *)&client, &len,
@@ -50,8 +53,11 @@ static void accept_all(int ep, int lfd, struct lb_worker *w)
         if (cfd == -1) {
             if (errno == EINTR || errno == ECONNABORTED)
                 continue;               /* skip this one */
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-                lb_log(LB_LOG_ERROR, "accept4: %s", strerror(errno));   /* EMFILE etc: keep serving */
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                lb_log(LB_LOG_ERROR, "accept4: %s", strerror(errno));   /* ENFILE etc: keep serving */
+                if (w != NULL)
+                    w->accept_at = w->now + ACCEPT_PAUSE_MS;
+            }
             return;
         }
         if (w != NULL) {
@@ -92,28 +98,77 @@ static void handle_conn(int ep, struct lb_conn *c)
     }
 }
 
-static long long now_ms(void)
+static int64_t now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* SIGTERM/SIGINT: stop accepting, let the open pairs finish. 1 = drain started */
-static int on_signal(int ep, int lfd, struct lb_worker *w)
+/* SIGTERM/SIGINT: stop accepting, let the open pairs finish. 1 = drain started
+ * Read even while draining: unread, epoll would report it forever. */
+static int on_signal(int ep, int lfd, struct lb_worker *w, int draining)
 {
     struct signalfd_siginfo si;
     int start = 0;
     while (read(w->sfd, &si, sizeof si) == (ssize_t)sizeof si) {
         if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT)
             start = 1;
+        else
+            lb_log(LB_LOG_INFO, "SIGHUP ignored, the reload comes through shm");
     }
-    if (start) {
-        epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL);
-        close(lfd);
-        lb_log(LB_LOG_INFO, "draining %d connections", lb_relay_live());
+    if (!start || draining)
+        return 0;
+    epoll_ctl(ep, EPOLL_CTL_DEL, lfd, NULL);
+    close(lfd);
+    lb_log(LB_LOG_INFO, "draining %d connections", lb_relay_live());
+    return 1;
+}
+
+/* 8 bytes = number of expirations; unread, epoll would report it forever */
+static void on_timer(struct lb_worker *w)
+{
+    uint64_t times;
+    if (read(w->tfd, &times, sizeof times) == (ssize_t)sizeof times)
+        w->armed = 0;
+}
+
+/* Level-triggered: a listener we can't accept from would wake us forever.
+ * Paused, the clients wait in the kernel queue. */
+static int update_listener(int ep, int lfd, struct lb_worker *w)
+{
+    int full = lb_relay_live() >= w->max_pairs;
+    int pause = full || w->now < w->accept_at;
+    if (pause == w->paused)
+        return 0;
+    struct epoll_event ev = { .events = pause ? 0 : EPOLLIN, .data.ptr = &listener_tag };
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, lfd, &ev) == -1)
+        return -1;
+    w->paused = pause;
+    if (full && w->now >= w->warn_at) {
+        lb_log(LB_LOG_WARN, "%d connections open, the fd limit: accept paused",
+               lb_relay_live());
+        w->warn_at = w->now + 1000;
     }
-    return start;
+    return 0;
+}
+
+/* Only moves the timer earlier. If a deadline was pushed back in the
+ * meantime we wake up once for nothing, but save a syscall per read. */
+static int arm_timer(struct lb_worker *w)
+{
+    int64_t at = lb_relay_next_deadline(w);
+    if (w->now < w->accept_at && (at == -1 || w->accept_at < at))
+        at = w->accept_at;
+    if (at == -1 || (w->armed != 0 && w->armed <= at))
+        return 0;
+    struct itimerspec its = {
+        .it_value = { .tv_sec = at / 1000, .tv_nsec = (at % 1000) * 1000000 },
+    };
+    if (timerfd_settime(w->tfd, TFD_TIMER_ABSTIME, &its, NULL) == -1)
+        return -1;
+    w->armed = at;
+    return 0;
 }
 
 int lb_loop_run(int lfd, struct lb_worker *w)
@@ -125,9 +180,10 @@ int lb_loop_run(int lfd, struct lb_worker *w)
         return -1;
     struct epoll_event lev = { .events = EPOLLIN, .data.ptr = &listener_tag };
     struct epoll_event sev = { .events = EPOLLIN, .data.ptr = &signal_tag };
+    struct epoll_event tev = { .events = EPOLLIN, .data.ptr = &timer_tag };
     if (epoll_ctl(ep, EPOLL_CTL_ADD, lfd, &lev) == -1
-        || (w != NULL && w->sfd >= 0
-            && epoll_ctl(ep, EPOLL_CTL_ADD, w->sfd, &sev) == -1)) {
+        || (w != NULL && epoll_ctl(ep, EPOLL_CTL_ADD, w->sfd, &sev) == -1)
+        || (w != NULL && epoll_ctl(ep, EPOLL_CTL_ADD, w->tfd, &tev) == -1)) {
         int saved = errno;
         close(ep);
         errno = saved;
@@ -135,7 +191,7 @@ int lb_loop_run(int lfd, struct lb_worker *w)
     }
 
     struct epoll_event evs[MAX_EVENTS];
-    long long drain_end = -1;
+    int64_t drain_end = -1;
     for (;;) {
         int timeout = -1;
         if (drain_end >= 0) {
@@ -152,18 +208,29 @@ int lb_loop_run(int lfd, struct lb_worker *w)
             errno = saved;
             return -1;
         }
+        if (w != NULL)
+            w->now = now_ms();
         for (int i = 0; i < n; i++) {
             if (evs[i].data.ptr == &listener_tag) {
                 if (drain_end < 0)
                     accept_all(ep, lfd, w);
             } else if (evs[i].data.ptr == &signal_tag) {
-                if (drain_end < 0 && on_signal(ep, lfd, w))
+                if (on_signal(ep, lfd, w, drain_end >= 0))
                     drain_end = now_ms() + LB_DRAIN_MS;
+            } else if (evs[i].data.ptr == &timer_tag) {
+                on_timer(w);
             } else if (w != NULL) {
                 lb_relay_on_event(evs[i].data.ptr, evs[i].events);
             } else {
                 handle_conn(ep, evs[i].data.ptr);
             }
+        }
+        if (w != NULL) {
+            lb_relay_expire(w);
+            if (drain_end < 0 && update_listener(ep, lfd, w) == -1)
+                lb_log(LB_LOG_ERROR, "epoll_ctl MOD: %s", strerror(errno));
+            if (arm_timer(w) == -1)
+                lb_log(LB_LOG_ERROR, "timerfd_settime: %s", strerror(errno));
         }
         lb_relay_reap();
     }

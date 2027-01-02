@@ -2,10 +2,13 @@
  *           --connect-timeout <ms> --idle-timeout <ms>      (decision 14)
  *           [--log-level error|warn|info|debug]             (decision 18) */
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include "config.h"
@@ -14,7 +17,7 @@
 #include "net.h"
 #include "worker.h"
 
-#define BACKLOG 511
+#define BACKLOG 4096     /* the kernel lowers it to somaxconn */
 
 static int usage(const char *prog)
 {
@@ -24,9 +27,21 @@ static int usage(const char *prog)
     return 2;
 }
 
+/* 2 fds per pair, a few kept for the listener, epoll, signalfd, timerfd, log */
+static int max_pairs(void)
+{
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == -1)
+        return -1;
+    rl.rlim_cur = rl.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &rl) == -1)
+        return -1;
+    return rl.rlim_max > INT_MAX ? INT_MAX / 2 : ((int)rl.rlim_max - 16) / 2;
+}
+
 int main(int argc, char **argv)
 {
-    struct lb_worker w = { .idx = -1, .sfd = -1 };
+    struct lb_worker w = { .idx = -1, .sfd = -1, .tfd = -1 };
     struct sockaddr_in listen_addr;
     const char *listen_s = NULL, *shm_name = NULL;
     enum lb_log_level level = LB_LOG_INFO;
@@ -45,9 +60,9 @@ int main(int argc, char **argv)
         } else if (strcmp(opt, "--shm") == 0) {
             shm_name = val;
         } else if (strcmp(opt, "--connect-timeout") == 0 && parse_long(val, 1, 600000, &v) == 0) {
-            w.connect_ms = v;
+            w.connectq.ms = v;
         } else if (strcmp(opt, "--idle-timeout") == 0 && parse_long(val, 1, 86400000, &v) == 0) {
-            w.idle_ms = v;
+            w.idleq.ms = v;
         } else if (strcmp(opt, "--log-level") == 0 && lb_log_parse_level(val, &level) == 0) {
             continue;
         } else {
@@ -55,10 +70,11 @@ int main(int argc, char **argv)
             return usage(argv[0]);
         }
     }
-    if (w.idx < 0 || listen_s == NULL || shm_name == NULL || w.connect_ms == 0)
+    if (w.idx < 0 || listen_s == NULL || shm_name == NULL
+        || w.connectq.ms == 0 || w.idleq.ms == 0)
         return usage(argv[0]);
 
-    char role[16];
+    char role[20];
     snprintf(role, sizeof role, "worker%d", w.idx);
     lb_log_init(level, role);
 
@@ -67,6 +83,7 @@ int main(int argc, char **argv)
     sigemptyset(&mask);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGHUP);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) == -1) {
         lb_log(LB_LOG_ERROR, "sigprocmask: %s", strerror(errno));
         return 1;
@@ -74,6 +91,12 @@ int main(int argc, char **argv)
     w.sfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
     if (w.sfd == -1) {
         lb_log(LB_LOG_ERROR, "signalfd: %s", strerror(errno));
+        return 1;
+    }
+    /* MONOTONIC: changing the date must not fire the timeouts */
+    w.tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (w.tfd == -1) {
+        lb_log(LB_LOG_ERROR, "timerfd_create: %s", strerror(errno));
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -86,12 +109,19 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    w.max_pairs = max_pairs();
+    if (w.max_pairs < 1) {
+        lb_log(LB_LOG_ERROR, "RLIMIT_NOFILE is too small");
+        return 1;
+    }
+
     int lfd = lb_listen_tcp_shared(&listen_addr, BACKLOG);
     if (lfd == -1) {
         lb_log(LB_LOG_ERROR, "listen %s: %s", listen_s, strerror(errno));
         return 1;
     }
-    lb_log(LB_LOG_INFO, "listening on %s", listen_s);
+    lb_log(LB_LOG_INFO, "listening on %s, at most %d connections",
+           listen_s, w.max_pairs);
 
     int rc = lb_loop_run(lfd, &w);
     if (rc == -1)
@@ -100,6 +130,7 @@ int main(int argc, char **argv)
         lb_log(LB_LOG_INFO, "drained, exiting");
     w.ops->destroy(w.sched);
     close(w.sfd);
+    close(w.tfd);
     lb_table_detach(w.table.shm);
     return rc == -1 ? 1 : 0;
 }

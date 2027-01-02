@@ -4,8 +4,8 @@
 a range is the smallest and the largest value over all runs. The tests are described in
 [README.md](README.md).
 
-`todo` rows are open work, not passes: the relay idle timeout is D6, and `active_conns` after a
-killed worker needs a decision on the shm contract.
+`todo` rows are open work, not passes: the relay idle timeout is D6 (closed since, see "D6 and D7"
+below), and `active_conns` after a killed worker needs a decision on the shm contract.
 
 ## Full suite, 10 runs
 
@@ -49,6 +49,17 @@ delay of at most one connect timeout (1 s). `max_ms` is the whole request, curl 
 | Test | ID | Expected | Result | Measured |
 |---|---|---|---|---|
 | respawn | FR-8 NFR-6 | kill -9 on a worker: new pid within 2 s, at most the open request fails | ok 20/20 | respawn_ms 157-175, requests 15-17, failed 0 |
+
+## D6 and D7, 2026-12-31
+
+3 labs at the same time, 5 runs each. In `worker_term` the failed requests are connections reset
+when the worker closes its listening socket (decision 20).
+
+| Test | ID | Expected | Result | Measured |
+|---|---|---|---|---|
+| worker_term | FR-9 | SIGTERM on each of 4 workers under load: all of them drain, at most 1% of the requests cut | ok 15/15 | requests 3838-5155, failed 0-1 |
+| disable | FR-6 | open request on disabled web1 is cut within a second, the others go on | ok 15/15 | cut_ms 304-429 |
+| fault_paused | FR-5 | container paused: health check keeps it UP; idle timeout closes the client | ok 15/15 | hung 0, passive_failures 2 |
 
 ## Memory, fds and races
 

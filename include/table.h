@@ -27,7 +27,12 @@ int lb_table_refresh(struct lb_table *t);
 /* in_use, UP and ENABLED */
 int lb_table_usable(const struct lb_table *t, int i);
 
+int lb_table_disabled(const struct lb_table *t, int i);
+
+/* active_conns: +1 when picked, -1 when given back. total_conns: only the
+ * connects that worked. */
 void lb_backend_acquire(const struct lb_table *t, int i);
+void lb_backend_connected(const struct lb_table *t, int i);
 void lb_backend_release(const struct lb_table *t, int i);
 
 #endif
