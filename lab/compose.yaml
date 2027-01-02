@@ -8,6 +8,7 @@ x-lab-image: &lab
 x-web: &web
   <<: *lab
   command: ["sh", "-c", "(backend $$ID 9000 --bind 0.0.0.0 --delay $$DELAY &); exec sleep infinity"]
+  cpuset: ${WEB_CPUSET:-}
 
 services:
   lb:
@@ -77,6 +78,7 @@ services:
     image: lb-bench
     init: true
     build: ../bench
+    cpuset: ${LOAD_CPUSET:-}
     sysctls:
       # many short connections: more ports, and TIME_WAIT ones can be used again after 1 s
       net.ipv4.ip_local_port_range: "1024 65000"
