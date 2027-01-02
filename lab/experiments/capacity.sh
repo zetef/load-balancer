@@ -3,6 +3,7 @@
 #   experiments/capacity.sh workers     1, 2, 4 workers, 12 backends, 200 connections (NFR-3)
 #   experiments/capacity.sh sources     1, 2, 4 loadgens with 50 each, 2 workers, 6 backends (NFR-4)
 #   experiments/capacity.sh clients     1000 connections and a slow client, 1 worker (NFR-1)
+#   experiments/capacity.sh latency     through the LB against direct to web1, 1 worker, 3 backends (NFR-8)
 # TIME=30 RUNS=3: seconds and runs of a row. Every run stays in build/lab/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -98,6 +99,7 @@ run() {         # row, loadgens, threads, connections
         "$(on lb cat /proc/sys/net/netfilter/nf_conntrack_count) $tw $l" >> "$OUT/$PART.$1.runs"
 }
 mid() { sort -n "$OUT/$PART.$1.runs" | sed -n "$(((RUNS + 1) / 2))p" | cut -d' ' -f"$2"; }
+med() { cut -d' ' -f"$2" "$OUT/$PART.$1.runs" | sort -n | sed -n "$(((RUNS + 1) / 2))p"; }     # of that column alone
 ratio() { awk -v a="$(mid "$1" 1)" -v b="$(mid "$2" 1)" 'BEGIN { printf "%.2f", a / b }'; }
 header() {
     echo "| $1 | Req/s | min - max | Against the first | p50 ms | p99 ms | LB CPU % | Backends CPU % | loadgen CPU % | Errors | Overflows | Failed connects | Conntrack | TIME_WAIT lb | TIME_WAIT loadgen |"
@@ -208,8 +210,31 @@ clients)
     at_most "NFR-1, errors in all the runs" "$(awk '{ e += $4 } END { print e }' "$OUT/clients.1000.runs")" 0
     at_most "NFR-1, slowest curl in ms" "$(awk -F' [|] ' '$5 > m { m = $5 } END { print m }' "$OUT/clients.rows")" 100
     ;;
+latency)
+    start 1
+    for ROUND in $(seq "$RUNS"); do
+        restart_lb 1
+        for c in 100 50 1; do       # 100 is the target, the others explain it and run 1/3 of the time
+            t=$((c > 1 ? 2 : 1)) s=$((c == 100 ? TIME : TIME / 3))
+            URL=http://172.28.0.11:9000/; TIME=$s run direct$c 1 $t $c
+            URL=http://$LB/; TIME=$s run lb$c 1 $t $c
+        done
+    done
+    header "Connections"
+    for c in 100 50 1; do
+        row "$c, direct" direct$c direct$c
+        row "$c, LB" lb$c direct$c
+    done
+    for c in 100 50 1; do
+        for q in "p50 2 0.5" "p99 3 2"; do
+            read -r name col max <<< "$q"
+            d=$(med direct$c "$col") l=$(med lb$c "$col")
+            at_most "NFR-8, $c connections, $name $l - $d ms" "$(awk -v a="$l" -v b="$d" 'BEGIN { printf "%.2f", a - b }')" "$max"
+        done
+    done
+    ;;
 *)
-    sed -n '2,6p' experiments/capacity.sh >&2
+    sed -n '2,7p' experiments/capacity.sh >&2
     exit 2
     ;;
 esac

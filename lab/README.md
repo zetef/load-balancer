@@ -17,6 +17,7 @@ experiments/limits.sh       # OS limits: open files, backlog, TIME_WAIT
 experiments/capacity.sh workers    # experiment 5: 1, 2, 4 workers, 7 min on a quiet laptop
 experiments/capacity.sh sources    # experiment 5: 1, 2, 4 loadgens, 5 min
 experiments/capacity.sh clients    # experiment 5: 1000 connections and a slow client, 3 min
+experiments/capacity.sh latency    # experiment 5: through the LB against direct, 7 min
 ```
 
 The scripts start the lab themselves and take it down at the end. The pass/fail tests are in
