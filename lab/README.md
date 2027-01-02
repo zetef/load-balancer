@@ -17,7 +17,8 @@ experiments/limits.sh       # OS limits: open files, backlog, TIME_WAIT
 experiments/capacity.sh workers    # experiment 5: 1, 2, 4 workers, 7 min on a quiet laptop
 experiments/capacity.sh sources    # experiment 5: 1, 2, 4 loadgens, 5 min
 experiments/capacity.sh clients    # experiment 5: 1000 connections and a slow client, 2 min
-experiments/capacity.sh latency    # experiment 5: through the LB against direct, 7 min
+experiments/capacity.sh latency    # experiment 5: through the LB against direct, 6 min
+experiments/capacity.sh bulk       # experiment 5: a 100 MiB download, LB against direct, 10 s
 ```
 
 The scripts start the lab themselves and take it down at the end. The pass/fail tests are in
@@ -177,16 +178,16 @@ The LB starts with `LB_NOFILE=256`. All clients connect at once and every backen
 | lb | LB -> backends | 20 |
 | web1, web2, web3 | LB -> backends | 13967, 13967, 13972 |
 
-- TIME_WAIT stays on the side that closes first. The backend closes after its answer, and wrk usually closes before our FIN gets to it. The LB is almost never first. The health checks are: the master connects and closes, 3 times per second.
+- TIME_WAIT stays on the side that closes first. The backend closes after its answer, and wrk usually closes before our FIN gets to it. The LB is almost never first here. With a single connection it is, probably because the worker has nothing else to do and its FIN gets to wrk first (5 s with `-c1`: 31696 entries on the LB for wrk -> LB, 62 for LB -> backends). That does not cost the LB any port, there it is the side that accepts. The health checks are always first: the master connects and closes, 3 times per second.
 - The numbers stop at half of the port range, because `connect` takes the even ports first: all ports in the two lists are even. The LB has 28232 ports, so 14116 even ones for each backend, and wrk has 31988. After that the ports are used again, in two different ways:
   - LB -> backends: the TIME_WAIT is on the backend, so the port is free on the LB. The kernel of the backend accepts the new SYN over the old entry.
   - wrk -> LB: the TIME_WAIT is on loadgen, the side that connects. It can take the port again after 1 s only because `compose.yaml` sets `tcp_tw_reuse` to 1.
 - If the LB closed first it would run out of ports, see Profile in [bench/README.md](../bench/README.md).
 
 ### 6. Capacity, `experiments/capacity.sh`
-2027-01-02, LB code of 135d7df. Every row is the run with the middle req/s of 3, 30 s each, one after another on a quiet laptop, with an LB restart before each run (`sources`: before each round of 1, 2, 4). The LB has 4 CPUs (cores 0-3), the backends cores 4-5, loadgen cores 6-9. 100% is one CPU. A request is a new connection on both sides. TIME_WAIT (`ss -s` right after the load, on the first loadgen) comes from one more run of 30 s per row, which gave the same picture: 1.79x and 2.91x for the workers, 1.23x for 4 loadgens.
+2027-01-02. LB code of 135d7df for the first two parts, 55b3bd9 for the others. In the first three parts every row is the run with the middle req/s of 3, 30 s each, one after another on a quiet laptop, with an LB restart before each run (`sources`: before each round of 1, 2, 4). The LB has 4 CPUs (cores 0-3), the backends cores 4-5, loadgen cores 6-9. 100% is one CPU. A request is a new connection on both sides. TIME_WAIT (`ss -s` right after the load, on the first loadgen) comes from one more run of 30 s per row, which gave the same picture: 1.79x and 2.91x for the workers, 1.23x for 4 loadgens.
 
-No errors, full backlogs or failed connects in any of these 28 runs, and no WARN or ERROR in the LB log.
+No errors, full backlogs or failed connects in any of the 28 runs of the first two parts, and no WARN or ERROR in the LB log.
 
 #### More workers
 200 connections, 12 backends (4 processes in each web container).
@@ -238,3 +239,36 @@ NFR-1 asks for 0 errors with 1000 connections on 1 worker, and a `curl` under 10
 - The 40 ms of a `curl` are waiting in line, not the slow client: 1000 connections / 19583 per second = 51 ms for wrk.
 - The backlog had to grow from 511 to 4096 for this. In short trials with 511 only about 510 connections were served at a time. The SYN of the others was dropped and sent again after 1 s, and one `curl` took 1052 ms. wrk does not show it: its latency does not count the wait for connect.
 - Conntrack is the next limit, 249351 of 262144.
+
+#### Latency against direct
+`wrk` through the LB (1 worker, 3 backends) and straight to web1, in turns, 3 rounds with an LB restart before each. 30 s with 100 connections, 10 s with 50 and 1. Each column is the median of its 3 values, as NFR-8 asks.
+
+| Connections | Path | Req/s | p50 ms | p99 ms | p50 added | p99 added |
+|---|---|---|---|---|---|---|
+| 100 | direct | 80997 | 0.37 | 0.88 | | |
+| 100 | LB | 26205 | 3.30 | 4.87 | 2.93 | 3.99 |
+| 50 | direct | 81130 | 0.25 | 0.63 | | |
+| 50 | LB | 26589 | 1.62 | 2.51 | 1.37 | 1.88 |
+| 1 | direct | 31301 | 0.01 | 0.01 | | |
+| 1 | LB | 15937 | 0.03 | 0.08 | 0.02 | 0.07 |
+
+NFR-8 asks for at most 0.5 ms more at p50 and 2 ms at p99, with 100 connections: NOT met. No errors in any run.
+
+- The added time is the line in front of the worker, which is at 100% CPU. It needs 1 / 26205 s = 38 us for a connection, so the last of 100 waits 3.8 ms. With 50 connections the p50 is half, with one it is 0.03 ms.
+- wrk always sends as fast as it can, so 100 connections mean 100 in line. Direct, its 2 threads are probably the limit (loadgen CPU 204%). The latency with more workers was not measured.
+- Direct, 100 connections are more than the 65 that fit in the backlog of web1: 3503 overflows in the 3 runs. With 50 there are none and the p50 target is still not met, so this does not change the result.
+
+#### A big download
+`curl` of 100 MiB from `bench/source.py` in its own container, direct and through the LB (1 worker), in turns, 5 runs each. The second pair is the same with 1 GiB, because 100 MiB take only 15 to 30 ms. A browser tab used about a quarter of a CPU during these runs.
+
+| Size | Path | MB/s | min - max | Against direct |
+|---|---|---|---|---|
+| 100 MiB | direct | 6568 | 6454 - 6806 | |
+| 100 MiB | LB | 3409 | 3216 - 3497 | 52% |
+| 1 GiB | direct | 7420 | 7383 - 7685 | |
+| 1 GiB | LB | 3671 | 3635 - 3740 | 49% |
+
+NFR-9 asks for 70% with 100 MB: NOT met. It is close to the 45% on loopback, see [bench/README.md](../bench/README.md).
+
+- Direct, each byte is copied twice, into the kernel and out of it. Through the LB it is four times, because the worker reads it into its buffer and writes it again.
+- `splice` would skip the two copies in the worker. Not written, so not measured.
